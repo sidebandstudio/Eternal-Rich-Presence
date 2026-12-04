@@ -27,6 +27,7 @@ import webbrowser
 
 # --noconsole builds set stdout/stderr to None; redirect to devnull so prints
 # don't crash the process.
+_HAS_CONSOLE = sys.stdout is not None
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w")
 if sys.stderr is None:
@@ -1059,14 +1060,21 @@ def run_host_mode() -> int:
         tray.run()
     except Exception as e:
         log.exception("System tray failed")
-        _msgbox(
-            f"System tray failed to start:\n{e}\n\nFalling back to console mode (Ctrl+C to quit)."
-        )
-        try:
-            while not stop_event.is_set():
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
+        if not _HAS_CONSOLE:
+            # The release exe has no console, so a console fallback left an
+            # invisible process broadcasting presence that only Task Manager
+            # could stop, while its mutex blocked every relaunch.
+            _msgbox(f"System tray failed to start:\n{e}\n\n{APP_NAME} will close.")
+        else:
+            _msgbox(
+                f"System tray failed to start:\n{e}\n\n"
+                "Falling back to console mode (Ctrl+C to quit)."
+            )
+            try:
+                while not stop_event.is_set():
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
 
     # --- teardown ---
     log.info("Shutting down")
