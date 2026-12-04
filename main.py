@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import webbrowser
 
@@ -219,6 +220,40 @@ def _load_tray_icon(path: str | None = None) -> "Image.Image":
     else:
         log.warning("Tray icon %s not found; using a generated icon", _TRAY_ICON)
     return Image.new("RGBA", (64, 64), (233, 69, 96, 255))
+
+
+def _clean_text(text: str) -> str:
+    """Replace control characters (newline, tab, ...) from track metadata
+    with spaces, so a title can't break the tooltip or menu layout."""
+    return "".join(" " if unicodedata.category(c) == "Cc" else c for c in str(text))
+
+
+def _fit_tooltip(text: str, limit: int = 127) -> str:
+    """Trim the tray tooltip to ``limit`` UTF-16 code units.
+
+    pystray copies it into NOTIFYICONDATAW.szTip, a fixed WCHAR[128]. Slicing
+    by code points let titles with emoji (two units each) overflow it, and
+    the resulting ValueError failed every tooltip update for that track."""
+    if len(text.encode("utf-16-le")) // 2 <= limit:
+        return text
+    out, units = [], 1  # one unit reserved for the ellipsis
+    for ch in text:
+        n = 2 if ord(ch) > 0xFFFF else 1
+        if units + n > limit:
+            break
+        out.append(ch)
+        units += n
+    return "".join(out) + "…"
+
+
+def _menu_text(text: str, limit: int = 64) -> str:
+    """Make provider/track text safe as a Win32 menu label: no control
+    characters, a bounded width, and '&' doubled so it isn't swallowed as a
+    keyboard mnemonic ("Simon & Garfunkel" showed as "Simon  Garfunkel")."""
+    text = _clean_text(text)
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text.replace("&", "&&")
 
 
 def _open_apple_music_search(track_name: str, artist_name: str) -> bool:
@@ -611,14 +646,15 @@ def run_host_mode() -> int:
             tip = f"{APP_NAME} | Paused"
         elif current_track:
             src = mgr.active_provider.name if mgr.active_provider else "Music"
-            tip = f"{APP_NAME} | {src}\n{current_track.title} — {current_track.artist}"
+            track = _clean_text(f"{current_track.title} — {current_track.artist}")
+            tip = f"{APP_NAME} | {src}\n{track}"
         elif mgr.state == "paused":
             tip = f"{APP_NAME} | Playback paused"
         elif mgr.state == "error":
             tip = f"{APP_NAME} | {mgr.status_detail}"
         else:
             tip = f"{APP_NAME} | Idle"
-        tray.title = tip[:127]
+        tray.title = _fit_tooltip(tip)
 
     def _poll_loop():
         idle_polls = 0
@@ -687,7 +723,7 @@ def run_host_mode() -> int:
             if paused.is_set():
                 return "Paused"
             if mgr.state == "error":
-                return mgr.status_detail
+                return _menu_text(mgr.status_detail)
             if mgr.state == "paused":
                 return "Playback paused"
             if t is None:
@@ -695,7 +731,7 @@ def run_host_mode() -> int:
             label = t.title
             if t.artist and t.artist != "Unknown Artist":
                 label += f" — {t.artist}"
-            return label
+            return _menu_text(label)
 
         def _provider_label(_item):
             p = mgr.active_provider
@@ -705,7 +741,7 @@ def run_host_mode() -> int:
             return "Discord: Connected" if dp.is_connected else "Discord: Disconnected"
 
         def _details_label(_item):
-            return mgr.status_detail
+            return _menu_text(mgr.status_detail)
 
         def on_toggle(_icon, _item):
             if paused.is_set():

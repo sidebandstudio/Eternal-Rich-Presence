@@ -152,3 +152,32 @@ def test_discord_join_link_routes_to_listener(routed):
 
 def test_bare_discord_launch_starts_host(routed):
     assert routed("discord-1475237860218241064://") == [("host",)]
+
+
+def _utf16_units(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def test_tooltip_fits_wchar_buffer_with_emoji():
+    tip = "EternalRichPresence | Spotify\n" + "🎵" * 200
+    fitted = main._fit_tooltip(tip)
+    assert _utf16_units(fitted) <= 127
+    assert fitted.endswith("…")
+    assert fitted.startswith("EternalRichPresence | Spotify\n🎵")
+
+
+def test_tooltip_short_text_unchanged():
+    assert main._fit_tooltip("EternalRichPresence | Idle") == "EternalRichPresence | Idle"
+    exact = "x" * 127
+    assert main._fit_tooltip(exact) == exact
+
+
+def test_menu_text_escapes_mnemonics_and_controls():
+    assert main._menu_text("Simon & Garfunkel") == "Simon && Garfunkel"
+    assert main._menu_text("line\nbreak\ttab") == "line break tab"
+
+
+def test_menu_text_is_bounded():
+    out = main._menu_text("曲" * 500)
+    assert len(out) == 64
+    assert out.endswith("…")
