@@ -60,7 +60,9 @@ if TYPE_CHECKING:
 
 log = get_logger("erp.main")
 
-_ICON_NAME = "Apple_Music_Icon.png"
+# Bundled by build.ps1 as the "assets" folder; resource_path finds it in
+# _MEIPASS when frozen and in the repo when run from source.
+_TRAY_ICON = os.path.join("assets", "tray.png")
 _OWN_CONSOLE_ENV = "ETERNALRP_OWN_CONSOLE"
 POLL_INTERVAL_SEC = 5
 IDLE_POLL_INTERVAL_SEC = 20
@@ -170,19 +172,26 @@ def _icon_path() -> str | None:
     """Resolve the tray icon image, checking PyInstaller bundle first."""
     from utils import resource_path
 
-    return resource_path(_ICON_NAME)
+    return resource_path(_TRAY_ICON)
 
 
-def _load_tray_icon() -> "Image.Image":
+def _load_tray_icon(path: str | None = None) -> "Image.Image":
+    """The tray image, or a generated stand-in if the file is missing or bad.
+
+    convert() forces the decode here: Image.open is lazy, so a truncated PNG
+    used to pass this check and then fail inside pystray, killing the tray."""
     from PIL import Image
 
-    path = _icon_path()
+    path = path or _icon_path()
     if path:
         try:
-            return Image.open(path)
+            with Image.open(path) as img:
+                return img.convert("RGBA")
         except Exception as e:
             log.warning("Could not load tray icon from %s: %s", path, e)
-    return Image.new("RGB", (64, 64), (252, 60, 68))
+    else:
+        log.warning("Tray icon %s not found; using a generated icon", _TRAY_ICON)
+    return Image.new("RGBA", (64, 64), (233, 69, 96, 255))
 
 
 def _open_apple_music_search(track_name: str, artist_name: str) -> bool:

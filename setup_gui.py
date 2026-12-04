@@ -14,6 +14,7 @@ their Discord Client ID and optional Spotify credentials without
 touching a text editor.
 """
 
+import os
 import tkinter as tk
 import webbrowser
 from tkinter import font as tkfont
@@ -118,15 +119,22 @@ def run_setup_gui() -> bool:
     sy = max(0, root.winfo_screenheight() // 2 - win_h // 2)
     root.geometry(f"{win_w}x{win_h}+{sx}+{sy}")
 
+    # resource_path also finds the icons inside a frozen build's _MEIPASS,
+    # where the release exe ships the assets folder. A missing or unreadable
+    # icon only costs the window its icon. .ico is Windows-only in Tk, so the
+    # PNG is the fallback elsewhere.
     try:
-        # resource_path also finds the icon inside a frozen build's _MEIPASS,
-        # where the release exe actually ships it.
-        icon_path = resource_path("Apple_Music_Icon.png")
-        if icon_path:
-            _photo = tk.PhotoImage(file=icon_path)
-            root.iconphoto(True, _photo)
+        ico_path = resource_path(os.path.join("assets", "icon.ico"))
+        if not ico_path:
+            raise FileNotFoundError("assets/icon.ico")
+        root.iconbitmap(default=ico_path)
     except Exception:
-        pass
+        try:
+            png_path = resource_path(os.path.join("assets", "tray.png"))
+            if png_path:
+                root.iconphoto(True, tk.PhotoImage(master=root, file=png_path))
+        except Exception as e:
+            log.debug("Setup window icon unavailable: %s", e)
 
     # Fixed bottom bar (status + buttons + footer) packed first so it always
     # keeps its space; everything above lives in a scrollable canvas.
