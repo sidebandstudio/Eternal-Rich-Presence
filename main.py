@@ -648,6 +648,7 @@ def run_host_mode() -> int:
     stop_event = threading.Event()
     paused = threading.Event()
     restart_requested = threading.Event()
+    setup_lock = threading.Lock()
     tray = None
 
     def _refresh_tray_title(current_track=None):
@@ -790,6 +791,12 @@ def run_host_mode() -> int:
                 _msgbox(f"Log file:\n{get_log_path()}")
 
         def on_open_setup(_icon, _item):
+            # The setup window's Tk loop also pumps the tray's messages, so the
+            # menu stays clickable while it is open; a second Open Setup would
+            # nest another Tk root inside the first.
+            if not setup_lock.acquire(blocking=False):
+                log.info("Setup window is already open")
+                return
             try:
                 from setup_gui import run_setup_gui
 
@@ -813,6 +820,8 @@ def run_host_mode() -> int:
                     "The setup window couldn't be opened.\n\n"
                     f"Check the log file for details:\n{get_log_path()}"
                 )
+            finally:
+                setup_lock.release()
 
         def on_open_config(_icon, _item):
             try:
