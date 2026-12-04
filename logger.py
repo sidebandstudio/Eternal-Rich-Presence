@@ -30,9 +30,15 @@ def _is_writable_dir(path: str) -> bool:
 
 
 def _log_dir() -> str:
+    # Per-user and away from the exe: a portable exe often sits in a synced
+    # Downloads or Desktop folder, and the log holds listening history and
+    # the names of people who joined. app_root() is the fallback for source
+    # runs off Windows. An unset LOCALAPPDATA must not become a relative
+    # "EternalRichPresence" directory in the current working directory.
+    local = os.environ.get("LOCALAPPDATA", "")
     preferred = [
+        os.path.join(local, APP_NAME) if local else "",
         app_root(),
-        os.path.join(os.environ.get("LOCALAPPDATA", ""), APP_NAME),
         os.path.join(tempfile.gettempdir(), APP_NAME),
     ]
     for path in preferred:
@@ -69,16 +75,21 @@ def _configure_base_logger() -> logging.Logger:
         base.addHandler(fh)
     except OSError:
         fallback_path = os.path.join(tempfile.gettempdir(), "eternalrp.log")
-        globals()["LOG_PATH"] = fallback_path
-        fh = RotatingFileHandler(
-            fallback_path,
-            maxBytes=2 * 1024 * 1024,
-            backupCount=1,
-            encoding="utf-8",
-        )
-        fh.setLevel(logging.DEBUG)
-        fh.setFormatter(_fmt)
-        base.addHandler(fh)
+        try:
+            fh = RotatingFileHandler(
+                fallback_path,
+                maxBytes=2 * 1024 * 1024,
+                backupCount=1,
+                encoding="utf-8",
+            )
+            fh.setLevel(logging.DEBUG)
+            fh.setFormatter(_fmt)
+            base.addHandler(fh)
+            globals()["LOG_PATH"] = fallback_path
+        except OSError:
+            # Nowhere writable: run without a log file rather than crash at
+            # import, before any error could even be shown.
+            pass
 
     stream = sys.stderr if sys.stderr is not None else open(os.devnull, "w")
     ch = logging.StreamHandler(stream)
