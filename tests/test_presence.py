@@ -346,3 +346,73 @@ def test_transient_missing_cover_keeps_cache(monkeypatch):
     dp._last_update_time = 0
     dp.update(track(cover=b"img"))  # identical bytes return
     assert len(calls) == 1  # no redundant re-upload
+
+
+def test_listening_card_shows_track_title_in_member_list():
+    dp, factory = make_dp()
+    dp.update(track())
+    kw = factory.last.updates[-1]
+    # 2 = Listening ("Listening to ..."), not 3 = Watching (PR #9) or the
+    # default 0 = Playing that issue #8 reported.
+    assert kw["activity_type"] == 2
+    # 2 = Details: the member list reads "Listening to <title>" instead of
+    # "Listening to EternalRichPresence".
+    assert kw["status_display_type"] == 2
+
+
+def test_pypresence_enums_are_passed_not_bare_ints(monkeypatch):
+    # pypresence >= 4.5 does ``activity_type.value``; a bare int raised
+    # AttributeError on every update and dropped the connection each poll.
+    import enum
+    import types
+
+    class ActivityType(enum.IntEnum):
+        LISTENING = 2
+
+    class StatusDisplayType(enum.IntEnum):
+        DETAILS = 2
+
+    fake_types = types.ModuleType("pypresence.types")
+    fake_types.ActivityType = ActivityType
+    fake_types.StatusDisplayType = StatusDisplayType
+    monkeypatch.setitem(sys.modules, "pypresence", types.ModuleType("pypresence"))
+    monkeypatch.setitem(sys.modules, "pypresence.types", fake_types)
+
+    dp, factory = make_dp()
+    dp.update(track())
+    kw = factory.last.updates[-1]
+    assert kw["activity_type"] is ActivityType.LISTENING
+    assert kw["status_display_type"] is StatusDisplayType.DETAILS
+
+
+def test_unrelated_type_error_still_surfaces_as_connection_error():
+    dp, factory = make_dp()
+
+    def broken_update(**kw):
+        raise TypeError("something else entirely")
+
+    factory.last.update = broken_update
+    for key in ("activity_type", "status_display_type"):
+        dp._unsupported_kw.add(key)
+    with pytest.raises(DiscordConnectionError):
+        dp.update(track())
+
+
+def test_discord_payload_rejection_keeps_connection():
+    class ServerError(Exception):
+        """Stand-in for pypresence.exceptions.ServerError."""
+
+    dp, factory = make_dp()
+    rpc = factory.last
+    calls = []
+
+    def rejecting_update(**kw):
+        calls.append(kw)
+        raise ServerError("Child 'activity' ... is invalid")
+
+    rpc.update = rejecting_update
+    dp.update(track())  # no DiscordConnectionError: the pipe is fine
+    assert dp.is_connected
+    assert len(factory.instances) == 1
+    dp.update(track())  # debounced: not resent every poll
+    assert len(calls) == 1

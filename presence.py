@@ -37,6 +37,30 @@ def _fit_field(text: str) -> str:
     return text[:_FIELD_MAX]
 
 
+def _listening_kwargs() -> dict:
+    """Activity kwargs for a "Listening to <title>" card.
+
+    pypresence >= 4.5 calls ``.value`` on these arguments, so a bare ``2``
+    raised AttributeError on every update and the presence never appeared.
+    Its own enums are passed when it has them; ints otherwise (a pypresence
+    without the enums also lacks the kwargs, which update() then drops).
+    """
+    try:
+        from pypresence.types import ActivityType, StatusDisplayType
+    except ImportError:
+        return {"activity_type": 2, "status_display_type": 2}
+    return {
+        "activity_type": ActivityType.LISTENING,
+        "status_display_type": StatusDisplayType.DETAILS,
+    }
+
+
+def _is_payload_rejection(exc: Exception) -> bool:
+    """True for pypresence's ServerError: Discord answered with an ERROR
+    event, so the pipe is alive and only this payload was refused."""
+    return any(cls.__name__ == "ServerError" for cls in type(exc).__mro__)
+
+
 class DiscordConnectionError(RuntimeError):
     """Raised when Discord RPC needs to be reconnected."""
 
@@ -56,8 +80,12 @@ class DiscordPresence:
     # so long sessions never hand Discord a dead image URL.
     _COVER_URL_TTL = 23 * 3600
     _COVER_CACHE_MAX = 32
-    # Discord activity type 2 renders "Listening to ..." with a progress bar.
-    _ACTIVITY_LISTENING = 2
+    # Optional update() kwargs, newest first: an older pypresence that rejects
+    # a tier with TypeError gets it dropped for the rest of the session.
+    _OPTIONAL_KW_TIERS = (
+        ("details_url", "state_url"),
+        ("activity_type", "status_display_type"),
+    )
 
     def __init__(
         self,
@@ -85,7 +113,7 @@ class DiscordPresence:
         self._cover_fail_at: dict = {}
         self._last_update_time: float = 0.0
         self._locked_start: int | None = None
-        self._supports_activity_type = True
+        self._unsupported_kw: set = set()
         self.current_track: TrackInfo | None = None
 
     def set_cover_upload(self, enabled: bool) -> None:
@@ -208,8 +236,10 @@ class DiscordPresence:
                 large_image=cover_url if cover_url else self._asset_key,
                 large_text=large_text,
             )
-            if self._supports_activity_type:
-                update_kw["activity_type"] = self._ACTIVITY_LISTENING
+            # Type 2 (Listening) shows "Listening to ..." with a progress bar
+            # instead of "Playing <app name>"; status_display_type 2 puts the
+            # track title, not the app name, in the member list (issue #8).
+            update_kw.update(_listening_kwargs())
             if locked_start is not None and track.duration_sec:
                 # With an end timestamp Discord shows a real progress bar.
                 update_kw["end"] = locked_start + int(track.duration_sec)
@@ -219,24 +249,20 @@ class DiscordPresence:
                 update_kw["small_text"] = provider_name
 
             try:
-                try:
-                    self._rpc.update(**update_kw)
-                except TypeError:
-                    # Installed pypresence predates activity_type support;
-                    # degrade to the classic "Playing" card once, permanently.
-                    if "activity_type" not in update_kw:
-                        raise
-                    update_kw.pop("activity_type")
-                    self._supports_activity_type = False
-                    log.info("pypresence lacks activity_type; presence shows as 'Playing'")
-                    self._rpc.update(**update_kw)
+                self._send(update_kw)
             except Exception as e:
-                log.error("Discord RPC update failed: %s (track=%s)", e, details, exc_info=True)
-                self._drop_connection()
-                raise DiscordConnectionError(str(e)) from e
+                if not _is_payload_rejection(e):
+                    log.error("Discord RPC update failed: %s (track=%s)", e, details, exc_info=True)
+                    self._drop_connection()
+                    raise DiscordConnectionError(str(e)) from e
+                # Discord refused this payload but the pipe is fine: keep the
+                # connection and hold off until the next track or refresh,
+                # instead of reconnecting every poll.
+                log.warning("Discord rejected the presence update: %s (track=%s)", e, details)
 
-            # Commit debounce state only after Discord accepted the payload, so
-            # a failed send is retried next poll instead of suppressed for 30s.
+            # Commit debounce state only once Discord answered (accepted or
+            # refused), so a dead-pipe send is retried next poll instead of
+            # suppressed for 30s.
             if track_changed:
                 log.info("Now playing: %s — %s", details, artist_raw)
             self._last_track_key = track_key
@@ -244,6 +270,26 @@ class DiscordPresence:
             self._last_cover_url_sent = cover_url
             self._last_update_time = now
             self._cleared = False
+
+    def _send(self, update_kw: dict) -> None:
+        """rpc.update(), dropping kwarg tiers the installed pypresence lacks."""
+        for key in self._unsupported_kw:
+            update_kw.pop(key, None)
+        while True:
+            try:
+                self._rpc.update(**update_kw)
+                return
+            except TypeError:
+                tier = next(
+                    (t for t in self._OPTIONAL_KW_TIERS if any(k in update_kw for k in t)),
+                    None,
+                )
+                if tier is None:
+                    raise
+                for key in tier:
+                    update_kw.pop(key, None)
+                self._unsupported_kw.update(tier)
+                log.info("Installed pypresence lacks %s; sending without them", ", ".join(tier))
 
     def clear(self):
         with self._lock:
