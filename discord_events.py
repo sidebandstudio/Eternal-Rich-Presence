@@ -24,7 +24,7 @@ import os
 import struct
 import threading
 import time
-from typing import Callable, Optional
+from collections.abc import Callable
 
 from logger import get_logger
 
@@ -105,7 +105,7 @@ def _is_valid_handle(h) -> bool:
     return h is not None and h != 0 and h != _INVALID_HANDLE
 
 
-def _open_pipe() -> Optional[int]:
+def _open_pipe() -> int | None:
     """Connect to the first available Discord IPC pipe."""
     for i in range(10):
         path = f"\\\\.\\pipe\\discord-ipc-{i}"
@@ -183,7 +183,7 @@ def _wait_for_frame(handle: int, deadline: float) -> bool:
     return False
 
 
-def _read(handle: int, timeout_ms: int = 5000) -> Optional[dict]:
+def _read(handle: int, timeout_ms: int = 5000) -> dict | None:
     """Blocking read of a single RPC frame with timeout.
 
     Returns the parsed JSON dict, ``None`` on timeout, or raises
@@ -224,12 +224,12 @@ class DiscordEventListener:
         self._client_id = client_id
         self._on_join = on_join
         self._auto_accept = auto_accept
-        self._handle: Optional[int] = None
+        self._handle: int | None = None
         # Serializes handle teardown between stop() (tray/main thread) and the
         # worker's finally block — an unsynchronized double CloseHandle could
         # close an unrelated handle if Windows reused the value in between.
         self._handle_lock = threading.Lock()
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
     def start(self):

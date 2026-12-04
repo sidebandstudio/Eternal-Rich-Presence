@@ -12,7 +12,7 @@ position compensation under both pywinrt projections of last_updated_time."""
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -41,7 +41,7 @@ def test_looks_like_apple_source():
 def test_elapsed_with_datetime_projection():
     # Current pywinrt projects DateTime as a timezone-aware datetime — the
     # old universal_time-only code silently returned 0.0 here.
-    tl = Timeline(datetime.now(timezone.utc) - timedelta(seconds=10))
+    tl = Timeline(datetime.now(UTC) - timedelta(seconds=10))
     assert 9.0 <= _smtc_elapsed_since_update(tl) <= 13.0
 
 
@@ -53,7 +53,7 @@ def test_elapsed_with_filetime_projection():
 
 
 def test_elapsed_never_negative():
-    tl = Timeline(datetime.now(timezone.utc) + timedelta(seconds=60))  # clock skew
+    tl = Timeline(datetime.now(UTC) + timedelta(seconds=60))  # clock skew
     assert _smtc_elapsed_since_update(tl) == 0.0
 
 

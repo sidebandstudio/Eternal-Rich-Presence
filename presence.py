@@ -11,7 +11,6 @@ import os
 import threading
 import time
 import uuid
-from typing import Optional
 
 from logger import get_logger
 from providers.base import TrackInfo
@@ -78,16 +77,16 @@ class DiscordPresence:
         # Unique per process: a shared literal party id would make every
         # installation of the app look like the same Discord party.
         self._party_id = f"eternal-{uuid.uuid4().hex[:12]}"
-        self._last_track_key: Optional[str] = None
-        self._last_cover_url_sent: Optional[str] = None
+        self._last_track_key: str | None = None
+        self._last_cover_url_sent: str | None = None
         # sha1 -> (url, uploaded_at): alternating albums no longer re-upload
         # identical art, and entries expire with the host's 24h URL lifetime.
         self._cover_cache: dict = {}
         self._cover_fail_at: dict = {}
         self._last_update_time: float = 0.0
-        self._locked_start: Optional[int] = None
+        self._locked_start: int | None = None
         self._supports_activity_type = True
-        self.current_track: Optional[TrackInfo] = None
+        self.current_track: TrackInfo | None = None
 
     def set_cover_upload(self, enabled: bool) -> None:
         """Live-apply the COVER_ART_UPLOAD privacy toggle from the tray."""
@@ -265,7 +264,7 @@ class DiscordPresence:
                 log.debug("RPC clear failed, dropping connection: %s", e)
                 self._drop_connection()
 
-    def _resolve_cover(self, cover_art: Optional[bytes]) -> Optional[str]:
+    def _resolve_cover(self, cover_art: bytes | None) -> str | None:
         if not self._cover_upload:
             return None
         if not cover_art:

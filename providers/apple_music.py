@@ -7,11 +7,9 @@
 # option) any later version. See <https://www.gnu.org/licenses/> for details.
 
 import asyncio
-import concurrent.futures
 import threading
 import time
 from datetime import datetime
-from typing import Optional
 
 from logger import get_logger
 
@@ -110,7 +108,7 @@ class AppleMusicProvider(BaseProvider):
             self._itunes_retry_at = now + self._ITUNES_REPROBE_INTERVAL
             return None
 
-    def get_now_playing(self) -> Optional[TrackInfo]:
+    def get_now_playing(self) -> TrackInfo | None:
         # iTunes COM first (richer data for legacy users), SMTC otherwise. A
         # dead or absent iTunes falls straight through to SMTC in the same
         # poll instead of blanking the presence until an app restart.
@@ -119,7 +117,7 @@ class AppleMusicProvider(BaseProvider):
             return track
         return self._poll_smtc()
 
-    def _poll_itunes(self) -> Optional[TrackInfo]:
+    def _poll_itunes(self) -> TrackInfo | None:
         if self._itunes is None:
             self._itunes = self._get_itunes()
         if self._itunes is None:
@@ -146,7 +144,7 @@ class AppleMusicProvider(BaseProvider):
             self._itunes_retry_at = time.monotonic() + self._ITUNES_REPROBE_INTERVAL
             return None
 
-    def _poll_smtc(self) -> Optional[TrackInfo]:
+    def _poll_smtc(self) -> TrackInfo | None:
         try:
             from winrt.windows.media.control import (
                 GlobalSystemMediaTransportControlsSessionManager as MediaManager,
@@ -265,7 +263,7 @@ class AppleMusicProvider(BaseProvider):
         future = asyncio.run_coroutine_threadsafe(_fetch(), loop)
         try:
             result = future.result(timeout=5)
-        except concurrent.futures.TimeoutError:
+        except TimeoutError:
             future.cancel()
             log.debug("SMTC fetch exceeded 5s; returning last known state")
             return self._last_smtc
@@ -287,7 +285,7 @@ class AppleMusicProvider(BaseProvider):
         return self._loop
 
     @staticmethod
-    async def _read_thumbnail(props) -> Optional[bytes]:
+    async def _read_thumbnail(props) -> bytes | None:
         """Read cover art with a short timeout; returns None on any failure."""
         try:
             thumb_ref = getattr(props, "thumbnail", None)
@@ -310,7 +308,7 @@ class AppleMusicProvider(BaseProvider):
                         pass
 
             return await asyncio.wait_for(_do_read(), timeout=3)
-        except (asyncio.TimeoutError, asyncio.CancelledError) as e:
+        except (TimeoutError, asyncio.CancelledError) as e:
             log.debug("Thumbnail read timeout/cancel: %s", e)
             return None
         except Exception as e:

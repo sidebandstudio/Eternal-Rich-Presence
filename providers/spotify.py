@@ -12,7 +12,6 @@ import tempfile
 import threading
 import time
 import urllib.request
-from typing import Optional
 
 from app_info import APP_NAME, DEFAULT_SPOTIFY_REDIRECT_URI
 from logger import get_logger
@@ -38,11 +37,11 @@ class SpotifyProvider(BaseProvider):
         self._client_secret = client_secret
         self._redirect_uri = redirect_uri
         self._sp = None
-        self._last_album_id: Optional[str] = None
-        self._cached_cover: Optional[bytes] = None
-        self._failed_album_id: Optional[str] = None
+        self._last_album_id: str | None = None
+        self._cached_cover: bytes | None = None
+        self._failed_album_id: str | None = None
         self._cover_retry_at: float = 0.0
-        self.last_error: Optional[str] = None
+        self.last_error: str | None = None
         self._init_client()
 
     # Bound spotipy's transport so a flaky network or a 429 storm can't stall
@@ -129,7 +128,7 @@ class SpotifyProvider(BaseProvider):
             self.last_error = "init_failed"
             log.warning("Spotify interactive authorization failed: %s", e)
 
-    def get_now_playing(self) -> Optional[TrackInfo]:
+    def get_now_playing(self) -> TrackInfo | None:
         if self._sp is None:
             return None
         try:
@@ -165,7 +164,7 @@ class SpotifyProvider(BaseProvider):
             log.debug("Spotify get_now_playing: %s", e)
             return None
 
-    def _fetch_cover(self, album_info: dict) -> Optional[bytes]:
+    def _fetch_cover(self, album_info: dict) -> bytes | None:
         album_id = album_info.get("id", "")
         if album_id and album_id == self._last_album_id:
             return self._cached_cover
@@ -266,7 +265,7 @@ class SpotifyProvider(BaseProvider):
             self.last_error = "unexpected_error"
             return False
 
-    def _search_track(self, track: str, artist: str) -> Optional[dict]:
+    def _search_track(self, track: str, artist: str) -> dict | None:
         """Search Spotify with structured query first, then plain-text fallback."""
         norm_track = self._normalize(track) or track.lower().strip()
         norm_artist = self._normalize(artist) if artist else ""
@@ -321,7 +320,7 @@ class SpotifyProvider(BaseProvider):
         return text.strip().lower()
 
     @classmethod
-    def _fuzzy_pick(cls, items: list, track: str, artist: str) -> Optional[dict]:
+    def _fuzzy_pick(cls, items: list, track: str, artist: str) -> dict | None:
         """Return the first search result whose title or artist partially
         matches the input, or ``None`` if nothing is close enough."""
         # A noise-only title ("(Live)") normalizes to "", and "" is a substring

@@ -11,7 +11,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Callable, Optional
+from collections.abc import Callable
 
 from app_info import (
     APP_NAME,
@@ -79,7 +79,7 @@ def render_config(
     )
 
 
-def read_config_values(path: Optional[str] = None) -> dict:
+def read_config_values(path: str | None = None) -> dict:
     """Tolerantly read config.py, returning defaults for anything missing or
     broken. Used to preserve settings (e.g. the privacy toggles) across
     rewrites and to prefill the setup GUI."""
@@ -100,7 +100,7 @@ def read_config_values(path: Optional[str] = None) -> dict:
     return values
 
 
-def update_config_values(path: Optional[str] = None, **changes) -> str:
+def update_config_values(path: str | None = None, **changes) -> str:
     """Rewrite config.py with ``changes`` applied on top of current values.
 
     Backs the tray quick-toggles: everything not being changed round-trips
@@ -122,7 +122,7 @@ def update_config_values(path: Optional[str] = None, **changes) -> str:
     return write_config_file(content, path)
 
 
-def write_config_file(content: str, path: Optional[str] = None) -> str:
+def write_config_file(content: str, path: str | None = None) -> str:
     """Atomically write config.py (temp file + rename), returning its path.
 
     A crash mid-write must never leave a truncated config.py behind."""
@@ -134,7 +134,7 @@ def write_config_file(content: str, path: Optional[str] = None) -> str:
     return path
 
 
-def resource_path(name: str) -> Optional[str]:
+def resource_path(name: str) -> str | None:
     """Locate a bundled resource: PyInstaller _MEIPASS first, then beside the
     exe, then the source tree. Returns None if the file doesn't exist."""
     if getattr(sys, "frozen", False):
@@ -178,7 +178,7 @@ def _multipart_post(
     filename: str,
     validate: Callable[[str], bool],
     timeout: float = 10.0,
-) -> Optional[str]:
+) -> str | None:
     """POST a multipart/form-data request with one file part.
 
     Returns the response body (a URL) if it is non-empty and passes ``validate``,
@@ -251,7 +251,7 @@ _UPLOAD_HOSTS = (
 )
 
 
-def upload_cover_art(thumbnail_bytes: bytes) -> Optional[str]:
+def upload_cover_art(thumbnail_bytes: bytes) -> str | None:
     """Upload image bytes to a public host and return the URL, or None.
 
     Tries expiring hosts first (litterbox 24h, then 0x0 24h) and falls back to
@@ -335,7 +335,7 @@ def build_join_secret(track: str, artist: str = "", position_sec: int = 0) -> st
     return f"eternalrp://sync?track={encoded_track}&artist={encoded_artist}&pos={safe_pos}"
 
 
-def parse_join_secret(uri: str) -> tuple[Optional[dict], Optional[str]]:
+def parse_join_secret(uri: str) -> tuple[dict | None, str | None]:
     """Parse an eternalrp:// URI into track details."""
     if not uri or not uri.startswith("eternalrp://"):
         return None, "invalid_scheme"
@@ -375,7 +375,7 @@ def parse_join_secret(uri: str) -> tuple[Optional[dict], Optional[str]]:
     }, None
 
 
-def _protocol_command(exe_path: Optional[str] = None) -> str:
+def _protocol_command(exe_path: str | None = None) -> str:
     """Build the shell command a protocol handler should invoke.
 
     When running from source, the interpreter alone would swallow the URI
@@ -389,7 +389,7 @@ def _protocol_command(exe_path: Optional[str] = None) -> str:
     return f'"{os.path.abspath(sys.executable)}" "{script}" "%1"'
 
 
-def _register_protocol(protocol: str, exe_path: Optional[str], silent: bool) -> bool:
+def _register_protocol(protocol: str, exe_path: str | None, silent: bool) -> bool:
     """Register a URL protocol handler under HKCU (no admin required)."""
     try:
         import winreg
@@ -415,13 +415,13 @@ def _register_protocol(protocol: str, exe_path: Optional[str], silent: bool) -> 
         return False
 
 
-def register_uri_scheme(exe_path: Optional[str] = None, silent: bool = False) -> bool:
+def register_uri_scheme(exe_path: str | None = None, silent: bool = False) -> bool:
     """Register the eternalrp:// protocol handler for the current Windows user."""
     return _register_protocol("eternalrp", exe_path, silent)
 
 
 def register_discord_launch(
-    client_id: str, exe_path: Optional[str] = None, silent: bool = False
+    client_id: str, exe_path: str | None = None, silent: bool = False
 ) -> bool:
     """Register discord-{client_id}:// protocol so Discord can launch the app on Join.
 
