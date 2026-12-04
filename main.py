@@ -39,7 +39,7 @@ _app_dir = (
 if _app_dir and _app_dir not in sys.path:
     sys.path.insert(0, _app_dir)
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 from app_info import (
     APP_AUTHOR,
@@ -166,7 +166,7 @@ def _msgbox(text: str, title: str = APP_NAME, info: bool = False) -> None:
         log.warning("MessageBox failed: %s", e)
 
 
-def _icon_path() -> Optional[str]:
+def _icon_path() -> str | None:
     """Resolve the tray icon image, checking PyInstaller bundle first."""
     from utils import resource_path
 

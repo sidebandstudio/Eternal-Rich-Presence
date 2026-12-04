@@ -17,7 +17,6 @@ touching a text editor.
 import tkinter as tk
 import webbrowser
 from tkinter import font as tkfont
-from typing import Optional
 
 from app_info import (
     APP_AUTHOR,
@@ -50,9 +49,9 @@ def _write_config(
     sp_id: str,
     sp_secret: str,
     sp_redirect: str,
-    auto_accept: Optional[bool] = None,
-    cover_upload: Optional[bool] = None,
-    cfg_path: Optional[str] = None,
+    auto_accept: bool | None = None,
+    cover_upload: bool | None = None,
+    cfg_path: str | None = None,
 ) -> str:
     """Write config.py and return the file path.
 
