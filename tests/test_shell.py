@@ -10,8 +10,10 @@
 tray text fitting and the self-restart environment. Pure logic only; nothing
 here needs Windows, a display, Discord or Spotify."""
 
+import logging
 import os
 import sys
+import types
 
 import pytest
 
@@ -69,3 +71,42 @@ def test_single_instance_degrades_off_windows():
         pytest.skip("real mutex on Windows")
     assert main._acquire_single_instance() is True
     main._release_single_instance()  # no handle held: a no-op
+
+
+def _fake_config(monkeypatch, **values):
+    monkeypatch.setitem(sys.modules, "config", types.SimpleNamespace(**values))
+
+
+def test_configured_client_id_normalizes(monkeypatch):
+    _fake_config(monkeypatch, CLIENT_ID=" 1475237860218241064 ")
+    assert main._configured_client_id() == "1475237860218241064"
+    _fake_config(monkeypatch, CLIENT_ID=1475237860218241064)  # unquoted in Notepad
+    assert main._configured_client_id() == "1475237860218241064"
+
+
+@pytest.mark.parametrize("value", [None, "", "YOUR_DISCORD_CLIENT_ID", "abc", "١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧"])
+def test_configured_client_id_rejects_garbage(monkeypatch, value):
+    _fake_config(monkeypatch, CLIENT_ID=value)
+    assert main._configured_client_id() == ""
+
+
+def test_configured_client_id_survives_broken_config(monkeypatch, tmp_path, caplog):
+    (tmp_path / "config.py").write_text(
+        'CLIENT_ID = "1475237860218241064"\nSPOTIFY_CLIENT_SECRET = "sekrit\n', encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "config", raising=False)
+    erp_log = logging.getLogger("erp")  # propagate=False, so attach directly
+    erp_log.addHandler(caplog.handler)
+    try:
+        assert main._configured_client_id() == ""
+    finally:
+        erp_log.removeHandler(caplog.handler)
+        sys.modules.pop("config", None)
+    assert "unreadable" in caplog.text
+    assert "sekrit" not in caplog.text
+
+
+def test_configured_client_id_without_config(monkeypatch):
+    monkeypatch.setitem(sys.modules, "config", None)  # import raises ImportError
+    assert main._configured_client_id() == ""

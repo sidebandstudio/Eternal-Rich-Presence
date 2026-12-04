@@ -52,6 +52,7 @@ from app_info import (
     DEFAULT_SPOTIFY_REDIRECT_URI,
     EMBEDDED_CLIENT_ID,
     PLACEHOLDER_CLIENT_ID,
+    is_valid_client_id,
 )
 from logger import get_log_path, get_logger
 
@@ -331,6 +332,24 @@ def _config_bool(name: str, default: bool = True) -> bool:
         return default
 
 
+def _configured_client_id() -> str:
+    """CLIENT_ID from config.py, normalized, or "" when missing, broken,
+    still the placeholder, or not a Discord id.
+
+    Catches everything: a hand-edited config.py with a syntax error must not
+    crash a CLI path, and the crash traceback would copy the offending line
+    of config.py, possibly the Spotify client secret, into the log."""
+    try:
+        from config import CLIENT_ID
+    except ImportError:
+        return ""
+    except Exception as e:
+        log.warning("config.py is unreadable (%s)", type(e).__name__)
+        return ""
+    cid = str(CLIENT_ID).strip() if CLIENT_ID is not None else ""
+    return cid if is_valid_client_id(cid) else ""
+
+
 def _build_spotify_provider():
     """Construct a SpotifyProvider from config, or None if unconfigured.
 
@@ -477,23 +496,12 @@ def run_host_mode() -> int:
     # Resolve and validate CLIENT_ID on a live path: a missing config, or one
     # still holding the placeholder, must trigger the setup GUI. (Previously this
     # check was unreachable, so a placeholder config silently failed to connect.)
-    try:
-        from config import CLIENT_ID
+    # An unquoted, garbage or syntactically broken CLIENT_ID (a plausible
+    # Notepad edit) routes into the setup GUI, which rewrites the file, rather
+    # than crashing every launch or failing silently in pypresence.
+    CLIENT_ID = _configured_client_id()
 
-        # str() + isdigit: an unquoted or garbage CLIENT_ID (a plausible
-        # Notepad edit) must route to setup, not fail silently in pypresence.
-        CLIENT_ID = str(CLIENT_ID).strip() if CLIENT_ID is not None else ""
-        needs_setup = not CLIENT_ID or CLIENT_ID == PLACEHOLDER_CLIENT_ID or not CLIENT_ID.isdigit()
-    except ImportError:
-        needs_setup = True
-    except Exception as e:
-        # A hand-edited config.py with a syntax error must route into the
-        # setup GUI (which rewrites the file), not crash every launch — the
-        # app itself tells users to edit config.py in Notepad.
-        log.warning("config.py is unreadable (%s); opening setup", e)
-        needs_setup = True
-
-    if needs_setup:
+    if not CLIENT_ID:
         log.info("Config missing or incomplete — launching setup GUI")
         try:
             from setup_gui import run_setup_gui
@@ -503,10 +511,8 @@ def run_host_mode() -> int:
                 return 1
             setup_completed = True
             _reload_config()
-            from config import CLIENT_ID
-
-            CLIENT_ID = str(CLIENT_ID).strip() if CLIENT_ID is not None else ""
-            if not CLIENT_ID or CLIENT_ID == PLACEHOLDER_CLIENT_ID:
+            CLIENT_ID = _configured_client_id()
+            if not CLIENT_ID:
                 _msgbox("Discord Client ID is still not set. Please try again.")
                 return 1
         except Exception as e:
@@ -1022,12 +1028,8 @@ def run_host_mode() -> int:
 
 def _clear_presence() -> int:
     """Connect to Discord RPC and forcibly clear any stuck activity."""
-    try:
-        from config import CLIENT_ID
-    except ImportError:
-        _msgbox("config.py with CLIENT_ID required.")
-        return 1
-    if not CLIENT_ID or CLIENT_ID == PLACEHOLDER_CLIENT_ID:
+    CLIENT_ID = _configured_client_id() or EMBEDDED_CLIENT_ID
+    if not CLIENT_ID:
         _msgbox("Set CLIENT_ID in config.py.")
         return 1
     try:
@@ -1110,15 +1112,7 @@ def main() -> int:
         # would be recreated in the same breath they're removed.
         from utils import unregister_protocols
 
-        cid = EMBEDDED_CLIENT_ID
-        try:
-            from config import CLIENT_ID as _uc
-
-            if _uc and str(_uc) != PLACEHOLDER_CLIENT_ID:
-                cid = str(_uc)
-        except Exception:
-            pass
-        ok = unregister_protocols(cid)
+        ok = unregister_protocols(_configured_client_id() or EMBEDDED_CLIENT_ID)
         msg = (
             "Listen Along link handlers were removed for this Windows account."
             if ok
@@ -1139,9 +1133,9 @@ def main() -> int:
         log.warning("eternalrp:// registration error: %s", e)
 
     try:
-        from config import CLIENT_ID as _cid
-
-        if _cid and _cid != PLACEHOLDER_CLIENT_ID:
+        # Validated: the id becomes part of a registry key path.
+        _cid = _configured_client_id()
+        if _cid:
             from utils import register_discord_launch
 
             if register_discord_launch(_cid, silent=True):
