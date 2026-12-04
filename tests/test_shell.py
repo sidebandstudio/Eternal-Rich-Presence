@@ -199,3 +199,20 @@ def test_config_editor_falls_back_to_edit_verb(monkeypatch):
     monkeypatch.setattr(main.os, "startfile", lambda p, v: verbs.append((p, v)), raising=False)
     main._open_in_editor("config.py")
     assert verbs == [("config.py", "edit")]
+
+
+def test_cli_output_shown_in_message_box_without_console(monkeypatch, capsys):
+    boxes = []
+    monkeypatch.setattr(main, "_msgbox", lambda text, *a, **kw: boxes.append(text))
+    monkeypatch.setattr(main, "_HAS_CONSOLE", False)
+    monkeypatch.setattr(sys, "argv", ["EternalRichPresence", "--version"])
+    assert main.main() == 0
+    assert boxes == [f"{main.APP_NAME} {main.APP_VERSION}"]
+
+
+def test_cli_output_printed_with_console(monkeypatch, capsys):
+    monkeypatch.setattr(main, "_msgbox", lambda *a, **kw: pytest.fail("message box shown"))
+    monkeypatch.setattr(main, "_HAS_CONSOLE", True)
+    monkeypatch.setattr(sys, "argv", ["EternalRichPresence", "--version"])
+    assert main.main() == 0
+    assert main.APP_VERSION in capsys.readouterr().out

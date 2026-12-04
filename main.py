@@ -28,10 +28,11 @@ import webbrowser
 # --noconsole builds set stdout/stderr to None; redirect to devnull so prints
 # don't crash the process.
 _HAS_CONSOLE = sys.stdout is not None
+# UTF-8: the locale codec raised UnicodeEncodeError on non-Latin paths.
 if sys.stdout is None:
-    sys.stdout = open(os.devnull, "w")
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
-    sys.stderr = open(os.devnull, "w")
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 _app_dir = (
     os.path.dirname(os.path.abspath(sys.executable))
@@ -341,10 +342,16 @@ def _open_in_editor(path: str) -> None:
         os.startfile(path, "edit")
 
 
+def _say(text: str) -> None:
+    """CLI output. The release exe is windowed, so print() goes nowhere;
+    without a console the text is shown in a message box instead."""
+    print(text)
+    if not _HAS_CONSOLE:
+        _msgbox(text, info=True)
+
+
 def _print_debug_paths() -> None:
-    print(f"app_dir={_app_dir}")
-    print(f"config={_config_path()}")
-    print(f"log={get_log_path()}")
+    _say(f"app_dir={_app_dir}\nconfig={_config_path()}\nlog={get_log_path()}")
 
 
 def _should_spawn_new_console(args: list[str]) -> bool:
@@ -1162,11 +1169,11 @@ def main() -> int:
         return _run_link(args)
 
     if "--version" in args:
-        print(f"{APP_NAME} {APP_VERSION}")
+        _say(f"{APP_NAME} {APP_VERSION}")
         return 0
 
     if "--help" in args or "-h" in args:
-        print(_USAGE)
+        _say(_USAGE)
         return 0
 
     unknown = [a for a in args if a.startswith("-") and a not in _KNOWN_FLAGS]
