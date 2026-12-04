@@ -399,7 +399,9 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
     position_sec = parsed["position_sec"]
 
     display = f"{track_name} by {artist_name}" if artist_name else track_name
-    log.info("[SYNC] Attempting to join %s at %ds", display, position_sec)
+    # %r: the title comes from a link anyone can craft, and a raw newline
+    # in it would forge extra log lines.
+    log.info("[SYNC] Attempting to join %r at %ds", display, position_sec)
 
     position_ms = position_sec * 1000
 
@@ -407,7 +409,7 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
         sp = spotify_provider if spotify_provider is not None else _build_spotify_provider()
         if sp is not None:
             if sp.search_and_play(track_name, artist_name, position_ms=position_ms):
-                log.info("Playback started on Spotify: %s at %ds", display, position_sec)
+                log.info("Playback started on Spotify: %r at %ds", display, position_sec)
                 return 0
             err = sp.last_error or ""
             # Transient Spotify states (no active device / server error) tell the
@@ -1092,6 +1094,9 @@ def main() -> int:
         log.info("Re-launching in a dedicated console window")
         return _spawn_in_new_console(args)
 
+    if args and _is_link_arg(args[0]):
+        return _run_link(args)
+
     if "--version" in args:
         print(f"{APP_NAME} {APP_VERSION}")
         return 0
@@ -1190,13 +1195,39 @@ def main() -> int:
     if "--clear" in args:
         return _clear_presence()
 
-    for a in args:
-        if a.startswith("eternalrp://"):
-            return run_listener_mode(a)
-        secret = _extract_discord_join(a)
-        if secret:
-            return run_listener_mode(secret)
+    return run_host_mode()
 
+
+# Real join links are at most ~170 characters (a 128-char Discord secret plus
+# the discord-<id>://join/ wrapper); anything far longer is not one of ours.
+_MAX_LINK_LEN = 1024
+
+
+def _is_link_arg(arg: str) -> bool:
+    return arg.lower().startswith(("eternalrp:", "discord-"))
+
+
+def _run_link(args: list[str]) -> int:
+    """Handle a protocol-handler launch.
+
+    The link is attacker-controlled input. Windows runs the handler as
+    ``exe "%1"``, so the link is always the only argument; anything after it
+    can only come from a crafted link that broke out of the quoting, so it
+    is dropped, and flags such as --unregister-uri are never honored."""
+    link = args[0]
+    if len(args) > 1:
+        log.warning("Ignoring %d extra argument(s) after a link", len(args) - 1)
+    if len(link) > _MAX_LINK_LEN:
+        log.warning("Ignoring an oversized link (%d chars)", len(link))
+        return run_listener_mode("")  # reports the link as invalid
+    if link.lower().startswith("eternalrp:"):
+        # URI schemes are case-insensitive; the parser expects lowercase.
+        return run_listener_mode("eternalrp:" + link[len("eternalrp:") :])
+    secret = _extract_discord_join(link)
+    if secret:
+        return run_listener_mode(secret)
+    # Discord launching the app for a Join without a secret in the URL: the
+    # host's event listener receives the ACTIVITY_JOIN over IPC instead.
     return run_host_mode()
 
 

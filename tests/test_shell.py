@@ -110,3 +110,45 @@ def test_configured_client_id_survives_broken_config(monkeypatch, tmp_path, capl
 def test_configured_client_id_without_config(monkeypatch):
     monkeypatch.setitem(sys.modules, "config", None)  # import raises ImportError
     assert main._configured_client_id() == ""
+
+
+@pytest.fixture
+def routed(monkeypatch):
+    """Run main.main() with the mode entry points replaced by recorders."""
+    calls = []
+    monkeypatch.setattr(main, "run_listener_mode", lambda uri: calls.append(("listen", uri)) or 0)
+    monkeypatch.setattr(main, "run_host_mode", lambda: calls.append(("host",)) or 0)
+    monkeypatch.setattr(main, "_spawn_in_new_console", lambda _a: pytest.fail("spawned console"))
+
+    def run(*argv):
+        monkeypatch.setattr(sys, "argv", ["EternalRichPresence", *argv])
+        assert main.main() == 0
+        return calls
+
+    return run
+
+
+def test_link_launch_ignores_smuggled_flags(routed, monkeypatch):
+    import utils
+
+    monkeypatch.setattr(utils, "unregister_protocols", lambda *_a: pytest.fail("flag honored"))
+    link = "eternalrp://sync?track=Song&artist=Queen&pos=42"
+    assert routed(link, "--unregister-uri", "--setup") == [("listen", link)]
+
+
+def test_link_launch_normalizes_scheme_case(routed):
+    assert routed("EternalRP://sync?track=A") == [("listen", "eternalrp://sync?track=A")]
+
+
+def test_oversized_link_is_rejected(routed):
+    huge = "eternalrp://sync?track=" + "A" * 5000
+    assert routed(huge) == [("listen", "")]
+
+
+def test_discord_join_link_routes_to_listener(routed):
+    out = routed("discord-1475237860218241064://join/track%3DA%26artist%3D%26pos%3D0")
+    assert out == [("listen", "eternalrp://sync?track=A&artist=&pos=0")]
+
+
+def test_bare_discord_launch_starts_host(routed):
+    assert routed("discord-1475237860218241064://") == [("host",)]
