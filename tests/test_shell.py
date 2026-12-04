@@ -181,3 +181,21 @@ def test_menu_text_is_bounded():
     out = main._menu_text("曲" * 500)
     assert len(out) == 64
     assert out.endswith("…")
+
+
+def test_config_opens_in_notepad_not_python(monkeypatch):
+    launched = []
+    monkeypatch.setattr(main.subprocess, "Popen", lambda argv, **_kw: launched.append(argv))
+    main._open_in_editor("C:\\app\\config.py")
+    assert launched == [["notepad.exe", "C:\\app\\config.py"]]
+
+
+def test_config_editor_falls_back_to_edit_verb(monkeypatch):
+    def no_notepad(*_a, **_kw):
+        raise FileNotFoundError("notepad.exe")
+
+    verbs = []
+    monkeypatch.setattr(main.subprocess, "Popen", no_notepad)
+    monkeypatch.setattr(main.os, "startfile", lambda p, v: verbs.append((p, v)), raising=False)
+    main._open_in_editor("config.py")
+    assert verbs == [("config.py", "edit")]

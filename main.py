@@ -329,6 +329,17 @@ def _open_path(path: str) -> None:
     os.startfile(path)
 
 
+def _open_in_editor(path: str) -> None:
+    """Open a text file for editing. os.startfile on config.py *runs* it
+    wherever Python owns the .py association (and asks "how do you want to
+    open this file?" elsewhere), so use Notepad, as the app's own messages
+    tell users to; the shell's "edit" verb is the fallback."""
+    try:
+        subprocess.Popen(["notepad.exe", path])
+    except OSError:
+        os.startfile(path, "edit")
+
+
 def _print_debug_paths() -> None:
     print(f"app_dir={_app_dir}")
     print(f"config={_config_path()}")
@@ -807,7 +818,7 @@ def run_host_mode() -> int:
             try:
                 if not os.path.isfile(_config_path()):
                     _create_default_config()
-                _open_path(_config_path())
+                _open_in_editor(_config_path())
             except Exception as e:
                 log.error("Could not open config file: %s", e, exc_info=True)
                 _msgbox(f"The config file couldn't be opened.\n\nPath:\n{_config_path()}")
@@ -1208,7 +1219,7 @@ def main() -> int:
         try:
             if not os.path.isfile(_config_path()):
                 _create_default_config()
-            _open_path(_config_path())
+            _open_in_editor(_config_path())
             return 0
         except Exception as e:
             log.error("Could not open config file: %s", e)
