@@ -47,3 +47,25 @@ def test_tray_icon_loads_real_png(tmp_path):
 
 def test_icon_paths_point_at_assets_folder():
     assert main._TRAY_ICON == os.path.join("assets", "tray.png")
+
+
+def test_restart_env_resets_pyinstaller_state_when_frozen(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("_MEIPASS2", "/tmp/_MEI123")
+    env = main._restart_env()
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert "_MEIPASS2" not in env
+
+
+def test_restart_env_untouched_from_source(monkeypatch):
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.delenv("PYINSTALLER_RESET_ENVIRONMENT", raising=False)
+    assert "PYINSTALLER_RESET_ENVIRONMENT" not in main._restart_env()
+
+
+def test_single_instance_degrades_off_windows():
+    # No kernel32: the check must never block startup.
+    if os.name == "nt":
+        pytest.skip("real mutex on Windows")
+    assert main._acquire_single_instance() is True
+    main._release_single_instance()  # no handle held: a no-op

@@ -107,11 +107,20 @@ def _acquire_single_instance() -> bool:
     connections fighting over the same presence."""
     global _single_instance_mutex
     try:
-        kernel32 = ctypes.windll.kernel32
+        from ctypes import wintypes
+
+        # use_last_error: ctypes captures GetLastError right after the call.
+        # Calling kernel32.GetLastError() separately can read a value that
+        # the interpreter already overwrote, letting a second instance start.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = kernel32.CreateMutexW(None, False, f"{APP_NAME}.SingleInstance")
+        last_error = ctypes.get_last_error()
         if not handle:
             return True  # can't tell — don't block startup over it
-        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        if last_error == 183:  # ERROR_ALREADY_EXISTS
             kernel32.CloseHandle(handle)
             return False
         _single_instance_mutex = handle  # keep the mutex alive for the process
@@ -119,6 +128,23 @@ def _acquire_single_instance() -> bool:
     except Exception as e:
         log.debug("Single-instance check unavailable: %s", e)
         return True
+
+
+def _release_single_instance() -> None:
+    """Drop the mutex early, so a restarted copy isn't turned away as a
+    duplicate while this process finishes exiting."""
+    global _single_instance_mutex
+    handle, _single_instance_mutex = _single_instance_mutex, None
+    if not handle:
+        return
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(handle)
+    except Exception as e:
+        log.debug("Releasing the single-instance mutex failed: %s", e)
 
 
 def _next_poll_interval(state: str, idle_polls: int) -> int:
@@ -212,12 +238,31 @@ def _open_apple_music_search(track_name: str, artist_name: str) -> bool:
         return False
 
 
+def _restart_env() -> dict:
+    """Environment for relaunching ourselves.
+
+    A one-file PyInstaller child that inherits the parent's environment
+    reuses the parent's _MEIPASS extraction folder, which the parent deletes
+    as it exits, so the restarted app crashed on startup. The reset flag
+    (PyInstaller 6.9+) makes the child unpack its own copy; _MEIPASS2 is the
+    variable older bootloaders used."""
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False):
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        env.pop("_MEIPASS2", None)
+    return env
+
+
 def _restart_self() -> None:
     if getattr(sys, "frozen", False):
         args = [sys.executable]
     else:
         args = [sys.executable, os.path.abspath(__file__)]
-    subprocess.Popen(args, close_fds=True)
+    try:
+        subprocess.Popen(args, env=_restart_env(), close_fds=True)
+    except OSError as e:
+        log.error("Restart failed: %s", e)
+        _msgbox(f"{APP_NAME} couldn't restart itself. Please launch it again.")
 
 
 def _config_path() -> str:
@@ -548,6 +593,7 @@ def run_host_mode() -> int:
 
     stop_event = threading.Event()
     paused = threading.Event()
+    restart_requested = threading.Event()
     tray = None
 
     def _refresh_tray_title(current_track=None):
@@ -699,7 +745,11 @@ def run_host_mode() -> int:
                         "Settings Saved",
                         info=True,
                     )
-                    _restart_self()
+                    # Relaunch only after teardown (see the end of this
+                    # function): spawning here raced the still-held
+                    # single-instance mutex, so the new copy reported
+                    # "already running" and exited, leaving no app at all.
+                    restart_requested.set()
                     stop_event.set()
                     _icon.stop()
             except Exception as e:
@@ -962,6 +1012,10 @@ def run_host_mode() -> int:
     poll_thread.join(timeout=10)
     atexit.unregister(_cleanup)
     dp.disconnect()
+
+    if restart_requested.is_set():
+        _release_single_instance()
+        _restart_self()
 
     return 0
 
