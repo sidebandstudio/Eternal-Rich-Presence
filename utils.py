@@ -153,8 +153,8 @@ def resource_path(name: str) -> str | None:
     return src if os.path.isfile(src) else None
 
 
-# catbox/litterbox reject some non-browser User-Agents, so uploads use a
-# browser-like UA. 0x0 accepts anything; keeping it uniform avoids three copies.
+# litterbox rejects some non-browser User-Agents, so uploads use a
+# browser-like UA.
 _UPLOAD_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -223,13 +223,10 @@ def _multipart_post(
     return None
 
 
-def _valid_url(url: str, must_contain: str = "") -> bool:
-    return url.startswith(("http://", "https://")) and len(url) < 500 and (must_contain in url)
-
-
-# Cover-art upload hosts, tried in order. Expiring hosts come first so that
-# "now playing" artwork is not permanently published; permanent catbox.moe is
-# only the last-resort fallback.
+# Cover-art upload host: the last resort when no public artwork URL exists.
+# Only an expiring host is used, so "now playing" artwork is never published
+# permanently. 0x0.st (its rules forbid automated mass uploads) and the
+# permanent catbox.moe fallback were dropped.
 _UPLOAD_HOSTS = (
     {
         "name": "litterbox.catbox.moe",
@@ -237,31 +234,14 @@ _UPLOAD_HOSTS = (
         "fields": {"reqtype": "fileupload", "time": "24h"},
         "file_field": "fileToUpload",
         # Litterbox serves uploads from litter.catbox.moe (NOT "litterbox").
-        "validate": lambda u: _valid_url(u, "litter."),
-    },
-    {
-        "name": "0x0.st",
-        "url": "https://0x0.st",
-        "fields": {"expires": "24"},
-        "file_field": "file",
-        "validate": lambda u: _valid_url(u, "0x0.st"),
-    },
-    {
-        "name": "catbox.moe",
-        "url": "https://catbox.moe/user/api.php",
-        "fields": {"reqtype": "fileupload"},
-        "file_field": "fileToUpload",
-        "validate": lambda u: _valid_url(u, "catbox.moe"),
+        "validate": lambda u: u.startswith("https://litter.catbox.moe/") and public_url_ok(u),
     },
 )
 
 
 def upload_cover_art(thumbnail_bytes: bytes) -> str | None:
-    """Upload image bytes to a public host and return the URL, or None.
-
-    Tries expiring hosts first (litterbox 24h, then 0x0 24h) and falls back to
-    the permanent catbox.moe only if both fail.
-    """
+    """Upload image bytes to an expiring public host (litterbox, 24h) and
+    return the URL, or None if the host is down or refuses the upload."""
     if not thumbnail_bytes or len(thumbnail_bytes) > 20 * 1024 * 1024:
         return None
     content_type, ext = _detect_image_format(thumbnail_bytes)
@@ -269,8 +249,7 @@ def upload_cover_art(thumbnail_bytes: bytes) -> str | None:
 
     for host in _UPLOAD_HOSTS:
         try:
-            # Short per-host timeout: this runs on the poll thread, and three
-            # dead hosts at 10s each used to stall presence updates for ~30s.
+            # Short timeout: this runs on the poll thread.
             url = _multipart_post(
                 host["url"],
                 host["fields"],
@@ -290,7 +269,7 @@ def upload_cover_art(thumbnail_bytes: bytes) -> str | None:
         except Exception as e:
             log.debug("%s upload failed: %s", host["name"], e)
 
-    log.warning("Cover art upload failed (all hosts tried)")
+    log.warning("Cover art upload failed")
     return None
 
 

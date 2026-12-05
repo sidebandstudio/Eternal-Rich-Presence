@@ -16,10 +16,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils import (  # noqa: E402
+    _UPLOAD_HOSTS,
     _detect_image_format,
     _encode_within,
     _protocol_command,
-    _valid_url,
     is_autostart_enabled,
     set_autostart,
     unregister_protocols,
@@ -55,12 +55,19 @@ def test_detect_image_format_magic_bytes():
     assert _detect_image_format(b"ab") == ("image/jpeg", "jpg")
 
 
-def test_valid_url_requires_http_scheme():
-    assert _valid_url("https://litter.catbox.moe/x.jpg", "litter.")
-    assert _valid_url("http://0x0.st/abc", "0x0.st")
-    assert not _valid_url("httpfoo://evil.example", "")
-    assert not _valid_url("ftp://files.example/x", "")
-    assert not _valid_url("https://" + "a" * 600, "")
+def test_upload_only_to_expiring_host():
+    # No permanent host: "now playing" art must never be published for good.
+    assert [h["name"] for h in _UPLOAD_HOSTS] == ["litterbox.catbox.moe"]
+    assert _UPLOAD_HOSTS[0]["fields"]["time"] == "24h"
+
+
+def test_upload_response_must_be_a_litterbox_url():
+    validate = _UPLOAD_HOSTS[0]["validate"]
+    assert validate("https://litter.catbox.moe/abc123.jpg")
+    assert not validate("http://litter.catbox.moe/abc123.jpg")
+    assert not validate("https://evil.example/?https://litter.catbox.moe/")
+    assert not validate("https://litter.catbox.moe/" + "a" * 300)
+    assert not validate("Error: file too large")
 
 
 def test_registry_helpers_degrade_gracefully_off_windows():
