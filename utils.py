@@ -19,6 +19,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from collections.abc import Callable
 
 from app_info import (
@@ -109,27 +110,93 @@ class ConfigValues(dict):
 
 # A damaged privacy toggle must not silently turn the feature back on.
 _PRIVACY_SAFE = {"AUTO_ACCEPT_JOIN_REQUESTS": False, "COVER_ART_UPLOAD": False}
-_ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
+# Something that looks like an assignment at the start of a line.
+_ASSIGNMENT = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?!=)", re.MULTILINE)
+
+
+def _split_statements(text: str) -> list:
+    """Split config.py into top-level logical statements as Python's
+    tokenizer would: a newline inside a string or bracket, or after a
+    backslash, does not end one, and comments are skipped.
+
+    Returns [(chunk, complete)]; ``complete`` is False only for the last
+    chunk when a triple-quoted string or a bracket is still open at the
+    end of the file (everything from there on is inside it).
+    """
+    chunks = []
+    start = i = depth = 0
+    quote = ""  # the open string's delimiter
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 2  # an escape, or a backslash-newline continuation
+            elif text.startswith(quote, i):
+                i += len(quote)
+                quote = ""
+            elif c == "\n" and len(quote) == 1:
+                quote = ""  # unterminated: Python ends the string here too
+            else:
+                i += 1
+            continue
+        if c == "#":
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if c in "\"'":
+            quote = text[i : i + 3] if text[i : i + 3] in ('"""', "'''") else c
+            i += len(quote)
+            continue
+        if c == "\\" and text.startswith("\n", i + 1):
+            i += 2
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth = max(0, depth - 1)
+        elif c == "\n" and depth == 0:
+            chunks.append((text[start:i], True))
+            start = i + 1
+        i += 1
+    if text[start:].strip():
+        chunks.append((text[start:], len(quote) != 3 and depth == 0))
+    return chunks
 
 
 def _config_statements(text: str) -> tuple[list, bool]:
-    """Top-level statements of config.py and whether it parsed as a whole.
+    """Top-level statements of config.py, in order, and whether the file
+    parsed as a whole.
 
-    On a syntax error each single-line statement is parsed on its own, so
-    one broken line does not cost every other setting.
+    On a syntax error only unambiguous statements are recovered: each
+    logical statement that parses on its own. A key assigned anywhere in
+    one that does not (or in text an unterminated string or bracket
+    swallowed) is reported as a bare name: its value is in doubt.
     """
     try:
-        return ast.parse(text).body, True
-    except (SyntaxError, ValueError):
+        return _parse(text), True
+    except _PARSE_ERRORS:
         pass
-    statements = []
-    for line in text.splitlines():
-        if _ASSIGNMENT.match(line):
+    statements: list = []
+    for chunk, complete in _split_statements(text):
+        if complete:
             try:
-                statements.extend(ast.parse(line).body)
-            except (SyntaxError, ValueError):
+                statements.extend(_parse(chunk))
+                continue
+            except _PARSE_ERRORS:
                 pass
+        statements.extend(m.group(1) for m in _ASSIGNMENT.finditer(chunk))
     return statements, False
+
+
+_PARSE_ERRORS = (SyntaxError, ValueError, MemoryError, RecursionError)
+
+
+def _parse(text: str) -> list:
+    # Quietly: a SyntaxWarning (e.g. an invalid escape) quotes the file.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(text).body
 
 
 def _load_config(path: str) -> ConfigValues:
@@ -150,7 +217,12 @@ def _load_config(path: str) -> ConfigValues:
 
     statements, parsed_whole = _config_statements(text)
     status: dict = {}  # key -> True (read) / False (unreadable); last one wins
+    wrong_type = False
     for node in statements:
+        if isinstance(node, str):  # a key whose value is in doubt
+            if node in _CONFIG_DEFAULTS:
+                status[node] = False
+            continue
         if not (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
@@ -164,25 +236,28 @@ def _load_config(path: str) -> ConfigValues:
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
             status[key] = False
             continue
+        if key in _PRIVACY_SAFE and not isinstance(value, bool):
+            # "False", None, 0: not a real bool, so not a choice to honour.
+            status[key] = False
+            wrong_type = True
+            continue
         status[key] = True
         if value is not None:
             default = _CONFIG_DEFAULTS[key]
-            values[key] = bool(value) if isinstance(default, bool) else str(value)
-    if not parsed_whole:
-        # Keys on lines that would not parse at all.
-        for line in text.splitlines():
-            m = _ASSIGNMENT.match(line)
-            if m and m.group(1) in _CONFIG_DEFAULTS and m.group(1) not in status:
-                status[m.group(1)] = False
+            values[key] = value if isinstance(default, bool) else str(value)
 
     unreadable = tuple(k for k in _CONFIG_DEFAULTS if status.get(k) is False)
-    for key in unreadable:
-        if key in _PRIVACY_SAFE:
-            values[key] = _PRIVACY_SAFE[key]
     if unreadable or not parsed_whole:
+        # Damaged: a privacy setting is on only if it was read as True.
+        for key, safe in _PRIVACY_SAFE.items():
+            if status.get(key) is not True:
+                values[key] = safe
         values.recovered = True
         values.unreadable = unreadable
-        values.error = "SyntaxError" if not parsed_whole else "non-literal value"
+        if not parsed_whole:
+            values.error = "SyntaxError"
+        else:
+            values.error = "invalid value" if wrong_type else "non-literal value"
     return values
 
 
@@ -229,12 +304,28 @@ def update_config_values(path: str | None = None, **changes) -> str:
 
 
 def _backup_config(path: str) -> str:
-    """Copy config.py to the first free config.py[.N].bak (``*.bak`` is
-    gitignored; an earlier backup is never overwritten)."""
-    candidates = [f"{path}.bak"] + [f"{path}.{n}.bak" for n in range(1, 100)]
-    target = next((c for c in candidates if not os.path.exists(c)), candidates[0])
-    shutil.copy2(path, target)
-    return target
+    """Copy config.py to the first free name of config.py.bak,
+    config.py.1.bak, config.py.2.bak, ... (``*.bak`` is gitignored). The
+    name is claimed with an exclusive create, so an existing backup is never
+    overwritten, and there is no fixed number of slots."""
+    n = 0
+    while True:
+        target = f"{path}.bak" if n == 0 else f"{path}.{n}.bak"
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0))
+        except FileExistsError:
+            n += 1
+            continue
+        try:
+            with os.fdopen(fd, "wb") as dst, open(path, "rb") as src:
+                shutil.copyfileobj(src, dst)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(target)
+            raise
+        with contextlib.suppress(OSError):
+            shutil.copystat(path, target)
+        return target
 
 
 def write_config_file(content: str, path: str | None = None) -> str:
