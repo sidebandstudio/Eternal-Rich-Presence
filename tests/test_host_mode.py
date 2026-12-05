@@ -221,7 +221,9 @@ def host(monkeypatch, tmp_path):
         lambda cid, *a, **kw: h.record(("discord handler", cid)) or True,
     )
     monkeypatch.setattr(utils, "is_autostart_enabled", lambda: False)
-    monkeypatch.setattr(main, "_registered_discord_id", "")
+    monkeypatch.setattr(
+        utils, "unregister_protocols", lambda *a, **kw: h.record("unregistered") or True
+    )
     h.cfg = cfg
     yield h
     sys.modules.pop("config", None)
@@ -236,18 +238,62 @@ def _run_main(monkeypatch, *argv):
     return main.main()
 
 
+def _registry_writes(host):
+    return [e for e in host.events if e == "eternalrp" or e[0] == "discord handler"]
+
+
 def test_first_run_registers_the_discord_handler(host, monkeypatch):
     assert not host.cfg.exists()  # a clean account
     assert _run_main(monkeypatch) == 0
     assert host.cfg.exists()
-    assert ("discord handler", EMBEDDED_CLIENT_ID) in host.events
-    assert "eternalrp" in host.events
+    assert _registry_writes(host) == ["eternalrp", ("discord handler", EMBEDDED_CLIENT_ID)]
 
 
 def test_discord_handler_registered_once_when_config_exists(host, monkeypatch):
     _write_valid_config(host)
     assert _run_main(monkeypatch) == 0
-    assert host.events.count(("discord handler", EMBEDDED_CLIENT_ID)) == 1
+    assert _registry_writes(host) == ["eternalrp", ("discord handler", EMBEDDED_CLIENT_ID)]
+
+
+def test_host_launch_registers_once_with_the_final_client_id(host, monkeypatch):
+    # config.py is removed after the CLI starts and before host mode reads it:
+    # host mode recreates it with the embedded id, and only that id is written.
+    _write_valid_config(host, cid="12345678901234567")
+    monkeypatch.setattr(main, "_acquire_single_instance", lambda: host.cfg.unlink() is None or True)
+    assert _run_main(monkeypatch) == 0
+    assert ("presence", EMBEDDED_CLIENT_ID) in host.events
+    assert _registry_writes(host) == ["eternalrp", ("discord handler", EMBEDDED_CLIENT_ID)]
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["--version", "--help", "--print-paths", "--open-log", "--open-config", "--clear", "--setup"],
+)
+def test_information_and_maintenance_flags_never_write_the_registry(host, monkeypatch, flag):
+    _write_valid_config(host)
+    host.events.clear()
+    monkeypatch.setattr(main, "_open_path", lambda path: host.record("opened"))
+    monkeypatch.setattr(main, "_open_in_editor", lambda path: host.record("edited"))
+    monkeypatch.setattr(main, "_clear_presence", lambda: host.record("cleared") or 0)
+    fake_setup = types.ModuleType("setup_gui")
+    fake_setup.run_setup_gui = lambda: host.record("setup") or True
+    monkeypatch.setitem(sys.modules, "setup_gui", fake_setup)
+    assert _run_main(monkeypatch, flag) == 0
+    assert _registry_writes(host) == []
+    assert "unregistered" not in host.events
+
+
+def test_register_uri_writes_both_handlers_once(host, monkeypatch):
+    _write_valid_config(host)
+    assert _run_main(monkeypatch, "--register-uri") == 0
+    assert _registry_writes(host) == ["eternalrp", ("discord handler", EMBEDDED_CLIENT_ID)]
+
+
+def test_listen_along_link_launch_never_writes_the_registry(host, monkeypatch):
+    monkeypatch.setattr(main.webbrowser, "open", lambda url: True)
+    _write_valid_config(host)
+    assert _run_main(monkeypatch, "eternalrp://sync?track=Song&artist=A&pos=1") == 0
+    assert _registry_writes(host) == []
 
 
 def _assert_clean_teardown(host):

@@ -503,29 +503,33 @@ def _configured_client_id(values=None) -> str:
     return cid if is_valid_client_id(cid) else ""
 
 
-_registered_discord_id = ""
+def _register_link_handlers(cid: str, silent: bool = True) -> bool:
+    """Point eternalrp:// and, for a valid ``cid``, discord-<cid>:// at this
+    copy of the app (HKCU only). Returns whether every write succeeded.
 
-
-def _register_discord_handler(cid: str) -> None:
-    """Point discord-<cid>:// at this app, once per id per process.
-
-    Called at startup and again by host mode once it has the final id: on a
-    clean account config.py doesn't exist at startup, so the handler used to
-    be skipped and Discord couldn't launch the app for a Join. ``cid`` must
-    already be validated, because it becomes part of a registry key path."""
-    global _registered_discord_id
-    if not cid or cid == _registered_discord_id:
-        return
+    Only host mode (once, with its final client id), --register-uri and the
+    tray's Repair item call this; information and maintenance flags must
+    never touch the registry. Host mode doing it on every start also heals
+    the handlers after the exe is moved. ``cid`` must already be validated,
+    because it becomes part of a registry key path."""
     try:
-        from utils import register_discord_launch
+        from utils import register_discord_launch, register_uri_scheme
 
-        if register_discord_launch(cid, silent=True):
-            _registered_discord_id = cid
-            log.info("discord-%s:// protocol registered successfully", cid)
+        ok = register_uri_scheme(silent=silent)
+        if ok:
+            log.info("eternalrp:// protocol registered successfully")
         else:
-            log.warning("discord-%s:// registration failed", cid)
+            log.warning("eternalrp:// registration failed for the current Windows user")
+        if cid:
+            if register_discord_launch(cid, silent=silent):
+                log.info("discord-%s:// protocol registered successfully", cid)
+            else:
+                log.warning("discord-%s:// registration failed", cid)
+                ok = False
+        return ok
     except Exception as e:
-        log.warning("Discord protocol registration error: %s", type(e).__name__)
+        log.warning("Listen Along link registration error: %s", type(e).__name__)
+        return False
 
 
 def _build_spotify_provider(values=None, interactive: bool = True):
@@ -730,7 +734,7 @@ def run_host_mode() -> int:
         "AUTO_ACCEPT_JOIN_REQUESTS": bool(cfg["AUTO_ACCEPT_JOIN_REQUESTS"]),
     }
 
-    _register_discord_handler(CLIENT_ID)
+    _register_link_handlers(CLIENT_ID)
 
     from manager import ProviderManager
 
@@ -1007,11 +1011,7 @@ def run_host_mode() -> int:
 
         def on_repair_listen_along(_icon, _item):
             try:
-                from utils import register_discord_launch, register_uri_scheme
-
-                ok_uri = register_uri_scheme()
-                ok_discord = register_discord_launch(CLIENT_ID)
-                if ok_uri and ok_discord:
+                if _register_link_handlers(CLIENT_ID, silent=False):
                     _msgbox(
                         "Listen Along links are ready for this Windows account.",
                         "Repair Listen Along",
@@ -1387,8 +1387,6 @@ def main() -> int:
         return 2
 
     if "--unregister-uri" in args:
-        # Handled before the automatic re-registration below, or the handlers
-        # would be recreated in the same breath they're removed.
         from utils import unregister_protocols
 
         ok = unregister_protocols(_configured_client_id() or EMBEDDED_CLIENT_ID)
@@ -1401,22 +1399,8 @@ def main() -> int:
         _msgbox(msg, "Listen Along", info=ok)
         return 0 if ok else 1
 
-    try:
-        from utils import register_uri_scheme
-
-        if register_uri_scheme(silent=True):
-            log.info("eternalrp:// protocol registered successfully")
-        else:
-            log.warning("eternalrp:// registration failed for the current Windows user")
-    except Exception as e:
-        log.warning("eternalrp:// registration error: %s", e)
-
-    _register_discord_handler(_configured_client_id())
-
     if "--register-uri" in args:
-        from utils import register_uri_scheme as _reg
-
-        ok = _reg()
+        ok = _register_link_handlers(_configured_client_id(), silent=False)
         msg = (
             "Listen Along link registration is ready for this Windows account."
             if ok
