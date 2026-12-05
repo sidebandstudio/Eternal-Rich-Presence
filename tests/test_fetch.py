@@ -36,6 +36,8 @@ class Server:
         self.respond = respond
         self.requests = []
         self.connections = 0
+        self.finished = 0  # connections the server is done with
+        self._done = threading.Condition()
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(8)
@@ -52,6 +54,20 @@ class Server:
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
     def _serve(self, conn):
+        try:
+            self._handle(conn)
+        finally:
+            with self._done:
+                self.finished += 1
+                self._done.notify_all()
+
+    def wait_finished(self, count, timeout=10.0):
+        """Wait until ``count`` connections have ended (the client closed
+        or reset them, or the response is done)."""
+        with self._done:
+            return self._done.wait_for(lambda: self.finished >= count, timeout)
+
+    def _handle(self, conn):
         with conn:
             conn.settimeout(3)
             data = b""
@@ -140,7 +156,7 @@ def test_gate_sends_the_request_only_when_it_says_so(server):
 
     with pytest.raises(utils._NotAdmitted):
         utils._fetch(urllib.request.Request(s.url("/secret-title")), 5.0, 1024, gate=refuse)
-    time.sleep(0.2)
+    assert s.wait_finished(1)  # the client hung up
     assert calls == ["asked"]
     assert s.connections == 1  # connected, but...
     assert s.requests == []  # ...the request never left
@@ -173,10 +189,11 @@ def test_upload_gives_up_at_its_deadline_and_honours_the_gate(server, monkeypatc
     started = time.monotonic()
     assert utils.upload_cover_art(b"\x89PNG\r\n\x1a\nart") is None
     assert time.monotonic() - started < 1.0 + SLACK
+    assert s.wait_finished(1)  # the timed-out upload's connection is over
     before = len(s.requests)
     assert utils.upload_cover_art(b"\x89PNG\r\n\x1a\nart", gate=lambda send: False) is None
-    time.sleep(0.2)
-    assert len(s.requests) == before  # vetoed: nothing sent
+    assert s.wait_finished(2)  # the vetoed one connected and hung up...
+    assert len(s.requests) == before  # ...without sending anything
 
 
 # --- final review, item 4: name resolution and connecting are inside the
@@ -290,3 +307,92 @@ def test_loopback_requests_bypass_a_system_proxy(server, monkeypatch):
     s = server(ok(b"direct"))
     assert utils._fetch(urllib.request.Request(s.url()), 5.0, 1024) == b"direct"
     assert s.requests  # reached the server itself, not the proxy
+
+
+# --- the watchdog itself, with a controlled timer and clock ---------------------
+
+
+class FakeTimer:
+    """Stands in for threading.Timer: records its interval and fires only
+    when the test says so."""
+
+    made: list = []
+
+    def __init__(self, interval, function, args=None, kwargs=None):
+        self.interval, self.function = interval, function
+        self.args, self.kwargs = args or (), kwargs or {}
+        self.started = self.cancelled = False
+        self.daemon = False
+        FakeTimer.made.append(self)
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+    def fire(self):
+        self.function(*self.args, **self.kwargs)
+
+
+@pytest.fixture
+def fake_timer(monkeypatch):
+    FakeTimer.made = []
+    monkeypatch.setattr(utils.threading, "Timer", FakeTimer)
+    return FakeTimer.made
+
+
+def test_watchdog_fires_at_the_deadline_and_not_before(fake_timer, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(utils.time, "monotonic", lambda: now[0])
+    a, b = socket.socketpair()
+    try:
+        with utils._Guard(1.0, None) as guard:
+            (timer,) = fake_timer
+            assert timer.started and timer.interval == 1.0  # armed for the deadline
+            guard.watch(a)
+            now[0] = 1000.999
+            assert guard.remaining() > 0 and not guard.expired
+            a.sendall(b"still usable")  # nothing aborted before the deadline
+            assert b.recv(64) == b"still usable"
+            now[0] = 1001.0
+            assert guard.remaining() == 0  # due exactly at the deadline
+            fired = time.perf_counter()
+            timer.fire()
+            # Firing only aborts sockets: microseconds; a delayed abort shows.
+            assert time.perf_counter() - fired < 1.0
+            assert guard.expired
+            with pytest.raises(OSError):
+                a.sendall(b"x" * 65536 * 8)  # aborted: the socket is shut
+        assert timer.cancelled
+    finally:
+        a.close()
+        b.close()
+
+
+def test_only_the_watchdog_ends_a_dripping_request(server, fake_timer):
+    """Through _fetch: the watchdog is armed with the request's deadline,
+    nothing else ends a dripping response, and firing it ends the request
+    at once."""
+    s = server(slow_drip)
+    outcome = []
+
+    def fetch():
+        try:
+            utils._fetch(urllib.request.Request(s.url()), 1.0, 1024)
+            outcome.append("finished")
+        except Exception as e:
+            outcome.append(type(e))
+
+    worker = threading.Thread(target=fetch, daemon=True)
+    worker.start()
+    deadline = time.monotonic() + 10
+    while not (fake_timer and s.requests) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    (timer,) = fake_timer
+    assert timer.started and timer.interval == 1.0
+    worker.join(1.5)  # past the deadline, but the watchdog hasn't fired
+    assert worker.is_alive() and outcome == []
+    timer.fire()
+    worker.join(SLACK)
+    assert outcome == [TimeoutError]
