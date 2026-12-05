@@ -123,10 +123,15 @@ def _no_real_side_effects(request, monkeypatch, tmp_path):
     # Tests must exercise the guards, not the headless switch that skips them.
     monkeypatch.delenv("ETERNALRP_HEADLESS", raising=False)
     monkeypatch.delenv("ETERNALRP_OWN_CONSOLE", raising=False)
-    # Loopback test servers must not be reached through the machine's proxy.
+    # Loopback test servers must not be reached through a proxy: neither one
+    # from the environment nor the system's (urllib falls back to macOS's and
+    # Windows' own proxy settings when no proxy variable is set, so NO_PROXY
+    # must say "bypass everything" rather than be empty).
     for name in _PROXY_VARS:
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
 
     if "resolver" not in allowed:

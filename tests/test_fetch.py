@@ -280,3 +280,13 @@ def test_cancel_aborts_a_request_waiting_for_its_response(server):
         assert outcome == [utils._NotAdmitted]
     finally:
         hold.set()
+
+
+def test_loopback_requests_bypass_a_system_proxy(server, monkeypatch):
+    """urllib reads the system's proxy settings when no proxy variable is
+    set; the suite's NO_PROXY=* keeps loopback tests off any proxy."""
+    proxies = {"http": "http://localhost:9", "https": "http://localhost:9"}
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: proxies)
+    s = server(ok(b"direct"))
+    assert utils._fetch(urllib.request.Request(s.url()), 5.0, 1024) == b"direct"
+    assert s.requests  # reached the server itself, not the proxy
