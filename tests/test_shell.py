@@ -281,3 +281,26 @@ def test_shell_logs_exceptions_only_through_safe_error():
                 logged = isinstance(func, ast.Attribute) and getattr(func.value, "id", "") == "log"
                 if logged or getattr(func, "id", None) == "_msgbox":
                     assert _bare_uses(call, handler.name) == 0, f"{file}:{call.lineno}"
+
+
+def test_open_config_help_names_notepad():
+    line = next(line for line in main._USAGE.splitlines() if "--open-config" in line)
+    assert "Notepad" in line and "default editor" not in line
+
+
+def _github_slug(heading):
+    text = heading.strip().lower()
+    return "".join(c for c in text if c.isalnum() or c in " -_").replace(" ", "-")
+
+
+def test_readme_links_point_at_existing_headings():
+    import re
+
+    with open(os.path.join(_REPO, "README.md"), encoding="utf-8") as f:
+        slugs = {_github_slug(m[1]) for m in re.finditer(r"^#+\s+(.*)$", f.read(), re.M)}
+    anchors = []
+    for file in ("main.py", "setup_gui.py"):
+        with open(os.path.join(_REPO, file), encoding="utf-8") as f:
+            anchors += re.findall(r"APP_REPO_URL\}#([\w-]+)", f.read())
+    assert "spotify-setup" in anchors  # setup's "Open Setup Guide"
+    assert [a for a in anchors if a not in slugs] == []

@@ -79,7 +79,7 @@ Usage: EternalRichPresence [option | eternalrp:// link]
 
 Options:
   --setup            Open the settings window
-  --open-config      Open config.py in the default editor
+  --open-config      Open config.py in Notepad
   --open-log         Open the log file
   --print-paths      Print app/config/log paths
   --clear            Force-clear any stuck Discord presence
