@@ -856,6 +856,8 @@ def test_handshake_without_ready_gives_up_and_never_holds_the_lock(silent_discor
 
 
 READY_DELAY = [0.0]
+# Replaces the fake peer's handshake reply and its reply to commands.
+PEER = {"ready": None, "reply": None}
 
 
 @pytest.fixture
@@ -886,11 +888,13 @@ def answering_discord(monkeypatch):
             if recv_frame(conn) is None:
                 return
             presence_mod.time.sleep(READY_DELAY[0])
-            send_frame(conn, {"cmd": "DISPATCH", "evt": "READY", "data": {"v": 1}})
+            ready = PEER["ready"] or {"cmd": "DISPATCH", "evt": "READY", "data": {"v": 1}}
+            send_frame(conn, ready)
             while (frame := recv_frame(conn)) is not None:
                 frames.append(frame)
                 if frame[0] == 1:
-                    send_frame(conn, {"cmd": frame[1].get("cmd"), "evt": None, "data": {}})
+                    ack = {"cmd": frame[1].get("cmd"), "evt": None, "data": {}}
+                    send_frame(conn, PEER["reply"] or ack)
             frames.append(("eof", None))  # the client closed the connection
         except OSError:
             pass
@@ -1402,3 +1406,77 @@ def test_workers_stay_bounded_across_reconnects_while_requests_hang(monkeypatch)
     finally:
         release.set()
         dp.disconnect()
+
+
+# --- confirming review: Discord's own words never reach the log -------------
+
+PEER_MARKER = "xyzzy-peer-marker"
+
+
+@pytest.fixture
+def erp_log():
+    import logging
+
+    lines = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+
+    collector = Collect()
+    watched = [logging.getLogger("erp"), logging.getLogger()]
+    for target in watched:
+        target.addHandler(collector)
+    yield lines
+    for target in watched:
+        target.removeHandler(collector)
+
+
+def _peer_text_in(text):
+    return PEER_MARKER in text.lower()
+
+
+def test_real_pypresence_rejection_message_stays_out_of_the_log(answering_discord, erp_log):
+    rejection = {"code": 4000, "message": f"[{PEER_MARKER}] child activity invalid"}
+    PEER["reply"] = {"cmd": "SET_ACTIVITY", "evt": "ERROR", "data": rejection}
+    try:
+        dp = DiscordPresence("123", cover_upload=False)
+        dp.connect()
+        dp.update(track(duration=200), "Spotify")  # Discord refuses it
+        assert dp.is_connected  # a rejection keeps the connection
+    finally:
+        PEER["reply"] = None
+    dp.disconnect()
+    text = "\n".join(erp_log)
+    assert "Discord rejected the presence update: ServerError" in text
+    assert not _peer_text_in(text)
+
+
+def test_real_pypresence_handshake_error_stays_out_of_log_and_exception(answering_discord, erp_log):
+    PEER["ready"] = {"code": 4000, "message": f"{PEER_MARKER} invalid origin"}
+    try:
+        dp = DiscordPresence("123", cover_upload=False)
+        with pytest.raises(DiscordConnectionError) as raised:
+            dp.connect()
+    finally:
+        PEER["ready"] = None
+    assert str(raised.value) == "Discord connection failed (DiscordError (code 4000))"
+    assert not _peer_text_in(str(raised.value))
+    assert not _peer_text_in("\n".join(erp_log))
+
+
+def test_failed_update_keeps_the_peer_text_out_of_log_and_exception(erp_log):
+    class PeerError(Exception):
+        code = "4002"
+
+    dp, factory = make_dp()
+
+    def fail(**_kw):
+        raise PeerError(f"Discord said {PEER_MARKER}")
+
+    factory.last.update = fail
+    with pytest.raises(DiscordConnectionError) as raised:
+        dp.update(track(), "Spotify")
+    assert str(raised.value) == "Discord RPC update failed (PeerError (code 4002))"
+    assert not _peer_text_in("\n".join(erp_log))
+    assert not _peer_text_in(str(raised.value))

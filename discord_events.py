@@ -32,7 +32,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from logger import get_logger, safe_error
+from logger import get_logger
 
 log = get_logger("erp.discord_events")
 
@@ -455,7 +455,7 @@ class DiscordEventListener:
             except _Stopped:
                 raise
             except _PipeBroken as e:
-                log.debug("Event pipe broken, will reconnect: %s", safe_error(e))
+                log.debug("Event pipe broken, will reconnect: %s", _safe_reason(e))
                 return
             if data is not None:
                 self._handle_event(data)
@@ -507,4 +507,4 @@ class DiscordEventListener:
             except _Stopped:
                 raise
             except _PipeBroken as e:
-                log.debug("SEND_ACTIVITY_JOIN_INVITE failed: %s", safe_error(e))
+                log.debug("SEND_ACTIVITY_JOIN_INVITE failed: %s", _safe_reason(e))

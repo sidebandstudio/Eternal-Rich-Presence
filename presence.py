@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import inspect
 import os
+import re
 import threading
 import time
 import uuid
@@ -113,6 +114,19 @@ def _discard_rpc(rpc, *loops) -> None:
         except Exception as e:
             log.debug("Closing RPC transport: %s", type(e).__name__)
     _close_loops(*loops, loop)
+
+
+_DISCORD_CODE = re.compile(r"-?[0-9]{1,10}")
+
+
+def _discord_error(exc: BaseException) -> str:
+    """An error from talking to Discord as log text: its type and, when it
+    has one that is an integer, Discord's error code. Never its message:
+    pypresence puts the peer's own words there (ServerError, DiscordError)."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, bool) or not _DISCORD_CODE.fullmatch(str(code)):
+        return type(exc).__name__
+    return f"{type(exc).__name__} (code {int(str(code))})"
 
 
 class _ArtworkWithdrawn(Exception):
@@ -284,8 +298,14 @@ class DiscordPresence:
                 raise TimeoutError("Discord did not complete the handshake in time")
         if attempt["published"]:
             return
-        if attempt["error"] is not None:
-            raise attempt["error"]
+        error = attempt["error"]
+        if isinstance(error, (TimeoutError, DiscordConnectionError)):
+            raise error  # our own text, or asyncio's empty timeout
+        if error is not None:
+            # pypresence's handshake errors carry Discord's message.
+            raise DiscordConnectionError(
+                f"Discord connection failed ({_discord_error(error)})"
+            ) from error
         raise DiscordConnectionError("Disconnected while connecting")
 
     def _connect_attempt(self, attempt: dict, epoch: int) -> None:
@@ -344,11 +364,11 @@ class DiscordPresence:
                 rpc.clear(pid=os.getpid())
                 time.sleep(0.5)
             except Exception as e:
-                log.debug("RPC disconnect clear: %s", safe_error(e))
+                log.debug("RPC disconnect clear: %s", _discord_error(e))
             try:
                 rpc.close()
             except Exception as e:
-                log.debug("RPC disconnect close: %s", safe_error(e))
+                log.debug("RPC disconnect close: %s", _discord_error(e))
             _close_loops(getattr(rpc, "loop", None))
             self._reset_send_state()
             log.debug("RPC disconnected")
@@ -363,7 +383,7 @@ class DiscordPresence:
             try:
                 rpc.close()
             except Exception as e:
-                log.debug("RPC close after drop: %s", safe_error(e))
+                log.debug("RPC close after drop: %s", _discord_error(e))
             _close_loops(getattr(rpc, "loop", None))
             self._reset_send_state()
 
@@ -468,19 +488,16 @@ class DiscordPresence:
                 error = e
             if error is not None:
                 if not _is_payload_rejection(error):
-                    log.error(
-                        "Discord RPC update failed: %s (track=%s)", safe_error(error), details
-                    )
+                    reason = _discord_error(error)
+                    log.error("Discord RPC update failed: %s (track=%s)", reason, details)
                     self._drop_connection()
-                    raise DiscordConnectionError(
-                        f"Discord RPC update failed ({type(error).__name__})"
-                    ) from error
+                    raise DiscordConnectionError(f"Discord RPC update failed ({reason})") from error
                 # Discord refused this payload but the pipe is fine: keep the
                 # connection and hold off until the next track or refresh,
                 # instead of reconnecting every poll.
                 log.warning(
                     "Discord rejected the presence update: %s (track=%s)",
-                    safe_error(error),
+                    _discord_error(error),
                     details,
                 )
 
@@ -566,7 +583,7 @@ class DiscordPresence:
             except Exception as e:
                 # A failed clear means the pipe is gone. Drop the handle so the
                 # poll loop reconnects instead of showing Connected forever.
-                log.debug("RPC clear failed, dropping connection: %s", safe_error(e))
+                log.debug("RPC clear failed, dropping connection: %s", _discord_error(e))
                 self._drop_connection()
 
     def _resolve_media(self, track: TrackInfo) -> tuple[str | None, dict, int]:

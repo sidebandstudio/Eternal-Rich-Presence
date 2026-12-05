@@ -24,7 +24,7 @@ CORE_FILES = sorted(
     ["presence.py", "manager.py", "discord_events.py", "utils.py"]
     + [os.path.relpath(p, _REPO) for p in glob.glob(os.path.join(_REPO, "providers", "*.py"))]
 )
-_SANITISERS = ("safe_error", "_safe_reason", "_api_error", "type")
+_SANITISERS = ("safe_error", "_safe_reason", "_api_error", "_discord_error", "type")
 
 
 def _bare_uses(node, name):
@@ -90,3 +90,19 @@ def test_dependency_loggers_never_reach_the_app_log(name, level, monkeypatch):
         base.removeHandler(collector)
         root.removeHandler(collector)
     assert records == []
+
+
+def test_discord_modules_never_log_discord_text_through_safe_error():
+    """safe_error keeps plain words, and pypresence's ServerError and
+    DiscordError messages are the peer's words: presence.py and
+    discord_events.py log errors from Discord as their type and code only
+    (presence.py's one safe_error is for its own asyncio loops)."""
+    for file, allowed in (("presence.py", {"_close_loops"}), ("discord_events.py", set())):
+        with open(os.path.join(_REPO, file), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        for func in ast.walk(tree):
+            if not isinstance(func, ast.FunctionDef) or func.name in allowed:
+                continue
+            for call in ast.walk(func):
+                name = getattr(getattr(call, "func", None), "id", None)
+                assert name != "safe_error", f"{file}:{call.lineno} in {func.name}"
