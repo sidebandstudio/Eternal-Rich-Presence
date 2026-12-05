@@ -397,3 +397,73 @@ def test_real_process_link_launch_ignores_smuggled_flags(tmp_path):
     assert "Opened an Apple Music search" in text
     assert "handlers were removed" not in text
     _assert_secret_not_logged(text)
+
+
+def _menu_action(icon, *path):
+    items = icon.menu.items
+    for name in path:
+        item = next(i for i in items if getattr(i, "text", None) == name)
+        items = getattr(item.action, "items", None)
+    return item
+
+
+def test_restart_after_settings_saved_happens_after_teardown(host, monkeypatch):
+    fake_setup = types.ModuleType("setup_gui")
+    fake_setup.run_setup_gui = lambda: True  # the user saved
+    monkeypatch.setitem(sys.modules, "setup_gui", fake_setup)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", "C:\\Apps\\EternalRichPresence.exe")
+    spawned = []
+    monkeypatch.setattr(
+        main.subprocess,
+        "Popen",
+        lambda args, env=None, **kw: spawned.append(env) or host.record(("spawn", tuple(args))),
+    )
+
+    def open_setup(icon):
+        item = _menu_action(icon, "Dev", "Open Setup")
+        item.action(icon, item)
+
+    host.on_ready = open_setup
+    _write_valid_config(host)
+    assert main.run_host_mode() == 0
+    order = [
+        "listener stopped",
+        "presence disconnected",
+        "mutex released",
+        ("spawn", ("C:\\Apps\\EternalRichPresence.exe",)),
+    ]
+    assert [e for e in host.events if e in order] == order
+    assert spawned[0]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+
+def test_no_restart_on_plain_exit(host, monkeypatch):
+    monkeypatch.setattr(main.subprocess, "Popen", lambda *a, **kw: pytest.fail("restarted"))
+    _write_valid_config(host)
+    assert main.run_host_mode() == 0
+    assert "mutex released" not in host.events
+
+
+def test_repeated_poll_error_logs_one_traceback(host, monkeypatch, log_text):
+    def wait_for(count):
+        deadline = main.time.monotonic() + 5
+        while host.polls < count and main.time.monotonic() < deadline:
+            main.time.sleep(0.005)
+        assert host.polls >= count
+
+    def fail_recover_fail(icon):
+        host.poll_error = RuntimeError("boom")
+        wait_for(6)
+        host.poll_error = None  # one good poll resets the dedupe
+        wait_for(host.polls + 2)
+        host.poll_error = RuntimeError("boom")
+        wait_for(host.polls + 3)
+        icon.stop()
+
+    host.on_ready = fail_recover_fail
+    _write_valid_config(host)
+    assert main.run_host_mode() == 0
+    text = log_text()
+    assert text.count("Poll error (will retry)") == 2
+    assert text.count("Traceback") == 2
+    assert text.count("Poll error repeated") >= 5
