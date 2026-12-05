@@ -405,12 +405,16 @@ class DiscordEventListener:
             secret = body.get("secret")
             if not isinstance(secret, str):
                 secret = ""
-            log.info("ACTIVITY_JOIN received: %s", secret)
-            if secret:
-                try:
-                    self._on_join(secret)
-                except Exception as e:
-                    log.error("Join handler error: %s", e)
+            # The secret names the host's track: it goes to the callback,
+            # never into the log file.
+            if not secret:
+                log.info("ACTIVITY_JOIN received without a secret; ignored")
+                return
+            try:
+                self._on_join(secret)
+                log.info("ACTIVITY_JOIN received; dispatched to Listen Along")
+            except Exception as e:
+                log.error("ACTIVITY_JOIN received; join handler failed (%s)", type(e).__name__)
 
         elif evt == "ACTIVITY_JOIN_REQUEST":
             user = body.get("user")

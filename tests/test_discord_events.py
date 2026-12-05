@@ -200,3 +200,22 @@ def test_truncated_frame_times_out_instead_of_blocking(pipe, monkeypatch):
     with pytest.raises(de._PipeBroken, match="ncomplete"):
         de._read(1, timeout_ms=200)
     assert de.time.monotonic() - started < 1.5
+
+
+def test_join_secret_never_reaches_the_log(caplog):
+    import logging
+
+    secret = "eternalrp://sync?track=Private%20Song&artist=Someone&pos=5"
+    caplog.set_level(logging.DEBUG)
+    lst, joins = make_listener()
+    lst._handle_event({"evt": "ACTIVITY_JOIN", "data": {"secret": secret}})
+    assert joins == [secret]  # the URI still reaches the callback
+
+    def failing_handler(uri):
+        raise ValueError(f"cannot open {uri}")
+
+    lst._on_join = failing_handler
+    lst._handle_event({"evt": "ACTIVITY_JOIN", "data": {"secret": secret}})
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "ACTIVITY_JOIN" in logged
+    assert "Private" not in logged and "eternalrp://" not in logged
