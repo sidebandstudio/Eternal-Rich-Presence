@@ -126,7 +126,8 @@ def test_unreadable_privacy_toggle_falls_back_to_off(tmp_path):
     path = write(tmp_path, 'CLIENT_ID = "1"\nCOVER_ART_UPLOAD = Flase\n')
     vals = read_config_values(path)
     assert vals["COVER_ART_UPLOAD"] is False
-    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is True  # absent, not damaged
+    # Absent from a damaged file: off as well, not the permissive default.
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False
     assert vals.unreadable == ("COVER_ART_UPLOAD",)
 
 
@@ -146,3 +147,105 @@ def test_undecodable_file_counts_as_unreadable(tmp_path):
     assert vals.recovered is True
     assert set(vals.unreadable) == set(_CONFIG_DEFAULTS)
     assert vals["COVER_ART_UPLOAD"] is False and vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False
+
+
+# --- review finding G ---------------------------------------------------------
+
+
+def test_assignment_inside_an_unterminated_string_is_not_recovered(tmp_path):
+    path = write(
+        tmp_path,
+        'CLIENT_ID = "1"\n'
+        "COVER_ART_UPLOAD = False\n"
+        'NOTES = """started a note and never closed it\n'
+        "COVER_ART_UPLOAD = True\n"
+        'SPOTIFY_CLIENT_ID = "inside-the-string"\n',
+    )
+    vals = read_config_values(path)
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals["SPOTIFY_CLIENT_ID"] == ""  # never taken from inside the string
+    assert vals["CLIENT_ID"] == "1"
+    assert vals.recovered is True
+    assert set(vals.unreadable) == {"COVER_ART_UPLOAD", "SPOTIFY_CLIENT_ID"}
+
+
+def test_assignment_inside_an_unclosed_bracket_is_in_doubt(tmp_path):
+    path = write(
+        tmp_path,
+        "AUTO_ACCEPT_JOIN_REQUESTS = True\n"
+        "COVER_ART_UPLOAD = True\n"
+        "EXTRA = dict(\n"
+        "AUTO_ACCEPT_JOIN_REQUESTS = True,\n"
+        'CLIENT_ID = "9",\n',
+    )
+    vals = read_config_values(path)
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False  # in doubt: off
+    assert vals["COVER_ART_UPLOAD"] is True  # read cleanly before the damage
+    assert vals["CLIENT_ID"] == ""
+    assert set(vals.unreadable) == {"AUTO_ACCEPT_JOIN_REQUESTS", "CLIENT_ID"}
+
+
+def test_lines_after_a_broken_line_are_still_recovered(tmp_path):
+    path = write(
+        tmp_path,
+        "AUTO_ACCEPT_JOIN_REQUESTS = (\n"
+        "    True\n"
+        ")\n"
+        'ASSET_KEY = "broken\n'
+        "SPOTIFY_CLIENT_SECRET = 'has \"\"\" inside'  # a comment with ' and (\n"
+        "COVER_ART_UPLOAD = True\n",
+    )
+    vals = read_config_values(path)
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is True  # multi-line, complete
+    assert vals["SPOTIFY_CLIENT_SECRET"] == 'has """ inside'
+    assert vals["COVER_ART_UPLOAD"] is True
+    assert vals.unreadable == ("ASSET_KEY",)
+
+
+def test_damaged_file_without_the_toggles_turns_them_off(tmp_path):
+    path = write(tmp_path, 'CLIENT_ID = "1"\nSPOTIFY_CLIENT_ID = (\n')
+    vals = read_config_values(path)
+    assert vals.recovered is True
+    assert vals["CLIENT_ID"] == "1"
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False
+
+
+def test_privacy_toggles_must_be_real_bools(tmp_path):
+    text = render_config(client_id="1")
+    text = text.replace("AUTO_ACCEPT_JOIN_REQUESTS = True", "AUTO_ACCEPT_JOIN_REQUESTS = None")
+    text = text.replace("COVER_ART_UPLOAD = True", 'COVER_ART_UPLOAD = "False"')
+    vals = read_config_values(write(tmp_path, text))
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False
+    assert vals.recovered is True
+    assert vals.unreadable == ("AUTO_ACCEPT_JOIN_REQUESTS", "COVER_ART_UPLOAD")
+    assert vals.error == "invalid value"
+    assert vals["CLIENT_ID"] == "1"
+
+
+def test_rendered_config_reads_back_identically(tmp_path):
+    settings = {
+        "CLIENT_ID": "1475237860218241064",
+        "ASSET_KEY": "ic\"on'\\",
+        "SPOTIFY_CLIENT_ID": '"""id',
+        "SPOTIFY_CLIENT_SECRET": "sec\nret'''\\",
+        "SPOTIFY_REDIRECT_URI": "http://127.0.0.1:8888/callback?a=(b",
+        "AUTO_ACCEPT_JOIN_REQUESTS": False,
+        "COVER_ART_UPLOAD": True,
+    }
+    path = write(tmp_path, render_config(*settings.values()))
+    vals = read_config_values(path)
+    assert vals.recovered is False and vals.unreadable == ()
+    assert dict(vals) == settings
+
+
+def test_backups_have_no_slot_limit_and_are_never_overwritten(tmp_path):
+    path = write(tmp_path, DAMAGED)
+    names = ["config.py.bak"] + [f"config.py.{n}.bak" for n in range(1, 100)]
+    for name in names:
+        (tmp_path / name).write_text(f"older backup {name}", encoding="utf-8")
+    update_config_values(path, COVER_ART_UPLOAD=False)
+    for name in names:
+        assert (tmp_path / name).read_text(encoding="utf-8") == f"older backup {name}"
+    assert (tmp_path / "config.py.100.bak").read_text(encoding="utf-8") == DAMAGED

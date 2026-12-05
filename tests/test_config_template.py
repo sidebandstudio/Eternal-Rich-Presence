@@ -56,11 +56,13 @@ def test_missing_file_returns_defaults(tmp_path):
     assert vals["COVER_ART_UPLOAD"] is True
 
 
-def test_broken_config_returns_defaults(tmp_path):
+def test_broken_config_returns_defaults_with_privacy_off(tmp_path):
     path = str(tmp_path / "config.py")
     with open(path, "w", encoding="utf-8") as f:
         f.write('CLIENT_ID = "unterminated\n')
-    assert read_config_values(path) == _CONFIG_DEFAULTS
+    # Damaged and without the toggles: they read as off, not as the defaults.
+    expected = dict(_CONFIG_DEFAULTS, AUTO_ACCEPT_JOIN_REQUESTS=False, COVER_ART_UPLOAD=False)
+    assert read_config_values(path) == expected
 
 
 def test_non_string_values_coerced(tmp_path):

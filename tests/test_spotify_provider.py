@@ -381,3 +381,24 @@ def test_real_spotipy_cache_loss_does_not_block_the_poll(tmp_path, monkeypatch):
     if p._auth_thread is not None:
         p._auth_thread.join(2)
     assert len(runs) == 1 and p.last_error == "auth_pending"
+
+
+def test_503_with_retry_after_also_defers_the_next_poll(fake_spotipy, monkeypatch):
+    p = make_provider(fake_spotipy)
+    p._sp = FakeSp(ApiError(http_status=503, headers={"Retry-After": "120"}))
+    clock = [1000.0]
+    monkeypatch.setattr(spotify_mod.time, "monotonic", lambda: clock[0])
+    assert p.get_now_playing() is None
+    assert p.get_now_playing() is None
+    assert p._sp.calls == 1  # held off, as Spotify asked
+    clock[0] += 121
+    p.get_now_playing()
+    assert p._sp.calls == 2
+
+
+def test_503_without_retry_after_is_retried_next_poll(fake_spotipy):
+    p = make_provider(fake_spotipy)
+    p._sp = FakeSp(ApiError(http_status=503, headers={}))
+    p.get_now_playing()
+    p.get_now_playing()
+    assert p._sp.calls == 2
