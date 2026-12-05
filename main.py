@@ -342,6 +342,45 @@ def _confirm_tray_icon(is_present, re_add, stop_event: threading.Event) -> bool:
     return is_present()
 
 
+# pystray 0.19.5 runs setup on a non-daemon thread that first waits on a
+# private queue which only _mark_ready() feeds (_base.py, _start_setup). When
+# run() fails before that, as with CreateWindowEx failing in the Windows
+# backend (_win32.py, _run), nothing feeds it: the thread waits forever and
+# the process never exits, keeping the single-instance mutex.
+_TRAY_SETUP_JOIN_SEC = 5.0
+_force_exit = False  # set when a non-daemon thread can't be ended
+
+
+def _release_tray_setup_thread(icon) -> None:
+    """Let pystray's setup thread finish after the tray has stopped.
+
+    Feeding the readiness queue once more is harmless when the thread
+    already took its item; _tray_setup returns at once because shutdown has
+    begun. A thread that still doesn't end makes the process exit hard."""
+    global _force_exit
+    thread = getattr(icon, "_setup_thread", None)
+    if thread is None or not thread.is_alive():
+        return
+    ready = getattr(icon, "_Icon__queue", None)  # pystray's name-mangled self.__queue
+    if ready is not None:
+        ready.put(True)
+    thread.join(_TRAY_SETUP_JOIN_SEC)
+    if thread.is_alive():
+        log.warning("The tray's setup thread didn't finish; the process will exit hard")
+        _force_exit = True
+
+
+def _exit_process(code: int) -> None:
+    """Exit with ``code``. os._exit when a non-daemon thread would otherwise
+    keep the process (and its single-instance mutex) alive."""
+    if _force_exit:
+        for handler in log.parent.handlers:  # the "erp" logger's file handler
+            handler.flush()
+        os._exit(code)
+    else:
+        sys.exit(code)
+
+
 def _clean_text(text: str) -> str:
     """Replace control characters (newline, tab, ...) from track metadata
     with spaces, so a title can't break the tooltip or menu layout."""
@@ -1227,6 +1266,8 @@ def run_host_mode() -> int:
             # (and our polling) alive with no icon: an invisible process that
             # holds the single-instance mutex. Every failure therefore ends
             # the loop explicitly so startup falls through to teardown.
+            if stop_event.is_set():
+                return  # shutting down, or released after run() failed
             try:
                 try:
                     icon.visible = True
@@ -1269,25 +1310,16 @@ def run_host_mode() -> int:
         tray_error = str(e)
 
     if tray_error is not None:
-        if not _HAS_CONSOLE:
-            # The release exe has no console, so a console fallback left an
-            # invisible process broadcasting presence that only Task Manager
-            # could stop, while its mutex blocked every relaunch.
-            _msgbox(f"System tray failed to start:\n{tray_error}\n\n{APP_NAME} will close.")
-        else:
-            _msgbox(
-                f"System tray failed to start:\n{tray_error}\n\n"
-                "Falling back to console mode (Ctrl+C to quit)."
-            )
-            try:
-                while not stop_event.is_set():
-                    time.sleep(1)
-            except KeyboardInterrupt:
-                pass
+        # No tray means no app, with or without a console: the console
+        # fallback left a process broadcasting presence, holding the mutex
+        # that blocks every relaunch, until someone pressed Ctrl+C.
+        _msgbox(f"System tray failed to start:\n{tray_error}\n\n{APP_NAME} will close.")
 
     # --- teardown ---
     log.info("Shutting down")
     stop_event.set()
+    if tray is not None:
+        _release_tray_setup_thread(tray)
     if evt_listener:
         evt_listener.stop()
     poll_thread.join(timeout=10)
@@ -1501,8 +1533,9 @@ def _extract_discord_join(arg: str) -> str:
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        _code = main()
     except Exception as _fatal:
         log.critical("Fatal crash", exc_info=True)
         _msgbox(f"{APP_NAME} crashed:\n\n{_fatal}")
-        sys.exit(1)
+        _code = 1
+    _exit_process(_code)

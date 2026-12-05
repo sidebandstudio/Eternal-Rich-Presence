@@ -13,6 +13,7 @@ nothing here needs Windows, a display, Discord or Spotify."""
 
 import logging
 import os
+import queue
 import signal
 import sys
 import threading
@@ -40,6 +41,10 @@ class FakeHost:
         self.on_ready = lambda icon: icon.stop()
         self.show_error = None  # (image) -> exception to raise when shown, or None
         self.loop_timeout = 2.0  # how long the fake message loop waits for stop()
+        # Raised by run() before readiness, like CreateWindowEx failing in
+        # pystray's Windows backend.
+        self.create_window_error = None
+        self.setup_blocker = None  # an Event the setup thread waits on, if set
         self.icon = None
 
     def record(self, event):
@@ -82,13 +87,18 @@ def _fake_modules(host):
             host.record("icon re-added")
 
         def run(self, setup=None):
-            # As pystray 0.19.5 does: setup runs on its own thread, an
-            # exception there only kills that thread, and the message loop
-            # keeps running until stop() is called.
+            # As pystray 0.19.5 does: setup runs on its own thread, which
+            # first blocks until the backend reports ready (_mark_ready puts
+            # into the name-mangled queue); an exception in setup only kills
+            # that thread, and the message loop keeps running until stop().
             host.record("tray run")
             self._stopped = threading.Event()
+            self.__queue = queue.Queue()
 
             def setup_thread():
+                self.__queue.get()
+                if host.setup_blocker is not None:
+                    host.setup_blocker.wait()
                 try:
                     if setup is not None:
                         setup(self)
@@ -99,11 +109,16 @@ def _fake_modules(host):
                     return
                 host.on_ready(self)
 
-            thread = threading.Thread(target=setup_thread, daemon=True)
-            thread.start()
+            # pystray's thread is non-daemon; daemon here only so a broken
+            # build can't hang the test run. Tests assert it finished.
+            self._setup_thread = threading.Thread(target=setup_thread, daemon=True)
+            self._setup_thread.start()
+            if host.create_window_error is not None:
+                raise host.create_window_error  # before _mark_ready
+            self.__queue.put(True)  # _mark_ready
             if not self._stopped.wait(host.loop_timeout):
                 host.record("loop still running")  # an invisible live process
-            thread.join(5)
+            self._setup_thread.join(5)
 
         def stop(self):
             host.record("tray stop")
@@ -331,17 +346,6 @@ def test_unconfirmed_native_icon_exits_through_teardown(host, monkeypatch):
     assert host.events.count("icon re-added") == 3  # retried, as at a slow sign-in
     _assert_clean_teardown(host)
     assert any("will close" in box for box in host.boxes)
-
-
-def test_native_icon_that_appears_late_is_accepted(host, monkeypatch):
-    # Explorer not ready yet at sign-in: the add succeeds on a retry.
-    answers = iter([False, False, True])
-    monkeypatch.setattr(main, "_native_tray_icon_present", lambda _icon: next(answers))
-    monkeypatch.setattr(main, "_TRAY_CONFIRM_INTERVAL_SEC", 0.01)
-    _write_valid_config(host)
-    assert _run_main(monkeypatch) == 0
-    assert host.boxes == []
-    _assert_clean_teardown(host)
 
 
 def test_quitting_while_waiting_for_the_icon_is_not_a_failure(monkeypatch):
@@ -625,3 +629,69 @@ def test_tray_toggle_writes_one_core_snapshot_after_an_external_edit(host, monke
     assert backups == ["config.py.bak"]
     assert (host.cfg.parent / "config.py.bak").read_text(encoding="utf-8") == DAMAGED_CFG
     assert CFG_SECRET not in log_text()
+
+
+# --- tray failures before readiness, console runs, late Explorer ----------
+
+
+def test_window_failure_before_ready_releases_pystrays_setup_thread(host, monkeypatch):
+    host.create_window_error = OSError("CreateWindowEx failed")
+    _write_valid_config(host)
+    assert main.run_host_mode() == 1
+    assert not host.icon._setup_thread.is_alive()  # the process can exit
+    assert main._force_exit is False
+    _assert_clean_teardown(host)
+    assert any("will close" in box for box in host.boxes)
+
+
+def test_stuck_setup_thread_forces_the_process_to_exit(host, monkeypatch):
+    host.create_window_error = OSError("CreateWindowEx failed")
+    host.setup_blocker = threading.Event()  # never set: the thread can't finish
+    monkeypatch.setattr(main, "_TRAY_SETUP_JOIN_SEC", 0.05)
+    monkeypatch.setattr(main, "_force_exit", False)
+    _write_valid_config(host)
+    try:
+        assert main.run_host_mode() == 1
+        assert main._force_exit is True
+    finally:
+        host.setup_blocker.set()
+    exits = []
+    monkeypatch.setattr(main.os, "_exit", lambda code: exits.append(code))
+    main._exit_process(1)
+    assert exits == [1]
+
+
+def test_exit_process_normally_uses_sys_exit(monkeypatch):
+    monkeypatch.setattr(main, "_force_exit", False)
+    monkeypatch.setattr(main.os, "_exit", lambda code: pytest.fail("forced exit"))
+    with pytest.raises(SystemExit) as exc:
+        main._exit_process(3)
+    assert exc.value.code == 3
+
+
+def test_console_run_exits_when_the_icon_never_appears(host, monkeypatch):
+    monkeypatch.setattr(main, "_HAS_CONSOLE", True)
+    monkeypatch.setattr(main, "_native_tray_icon_present", lambda icon: False)
+    monkeypatch.setattr(main, "_TRAY_CONFIRM_ATTEMPTS", 2)
+    monkeypatch.setattr(main, "_TRAY_CONFIRM_INTERVAL_SEC", 0.01)
+    _write_valid_config(host)
+    result = []
+    runner = threading.Thread(target=lambda: result.append(main.run_host_mode()), daemon=True)
+    runner.start()
+    runner.join(10)
+    assert result == [1], "a console run waited for Ctrl+C instead of exiting"
+    _assert_clean_teardown(host)
+
+
+def test_late_icon_is_re_added_before_startup_is_reported(host, monkeypatch, log_text):
+    answers = iter([False, False, True])
+    monkeypatch.setattr(main, "_native_tray_icon_present", lambda _icon: next(answers))
+    monkeypatch.setattr(main, "_TRAY_CONFIRM_INTERVAL_SEC", 0.01)
+    host.on_ready = lambda icon: (host.record("ready"), icon.stop())
+    _write_valid_config(host)
+    assert main.run_host_mode() == 0
+    events = host.events
+    assert events.count("icon re-added") == 2
+    last_re_add = len(events) - 1 - events[::-1].index("icon re-added")
+    assert last_re_add < events.index("ready")
+    assert "System tray started" in log_text()
