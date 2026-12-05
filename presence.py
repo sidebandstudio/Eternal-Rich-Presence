@@ -61,6 +61,22 @@ def _is_payload_rejection(exc: Exception) -> bool:
     return any(cls.__name__ == "ServerError" for cls in type(exc).__mro__)
 
 
+def _close_loops(*loops) -> None:
+    """Close pypresence's private event loops.
+
+    pypresence makes a new asyncio loop in Presence() and another in
+    connect() and closes only the last, in close(). Every failed connect
+    (Discord not running: one per poll) left two loops, each holding an IOCP
+    handle and a socket pair on Windows, for the cyclic GC to find.
+    """
+    for loop in loops:
+        try:
+            if loop is not None and not loop.is_running():
+                loop.close()
+        except Exception as e:
+            log.debug("Closing RPC event loop: %s", e)
+
+
 class DiscordConnectionError(RuntimeError):
     """Raised when Discord RPC needs to be reconnected."""
 
@@ -145,7 +161,14 @@ class DiscordPresence:
             # Publish the handle only after the handshake succeeds, so a failed
             # connect never leaves a half-initialized client behind.
             rpc = self._make_rpc()
-            rpc.connect()
+            init_loop = getattr(rpc, "loop", None)
+            try:
+                rpc.connect()
+            except Exception:
+                _close_loops(init_loop, getattr(rpc, "loop", None))
+                raise
+            if getattr(rpc, "loop", None) is not init_loop:
+                _close_loops(init_loop)
             self._rpc = rpc
             self._cleared = True
             # Discord dropped the activity along with the old connection, so
@@ -173,6 +196,7 @@ class DiscordPresence:
                 rpc.close()
             except Exception as e:
                 log.debug("RPC disconnect close: %s", e)
+            _close_loops(getattr(rpc, "loop", None))
             self._reset_send_state()
             log.debug("RPC disconnected")
 
@@ -186,6 +210,7 @@ class DiscordPresence:
                 rpc.close()
             except Exception as e:
                 log.debug("RPC close after drop: %s", e)
+            _close_loops(getattr(rpc, "loop", None))
             self._reset_send_state()
 
     def update(self, track: TrackInfo, provider_name: str = ""):

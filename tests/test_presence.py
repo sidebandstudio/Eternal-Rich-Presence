@@ -558,3 +558,55 @@ def test_position_clamped_into_track_bounds():
     kw = factory.last.updates[-1]
     assert kw["end"] - kw["start"] == 200
     assert kw["start"] >= presence_mod.time.time() - 201
+
+
+class FakeLoop:
+    def __init__(self):
+        self.closed = False
+
+    def is_running(self):
+        return False
+
+    def close(self):
+        self.closed = True
+
+
+def test_failed_connect_closes_pypresence_event_loops():
+    made = []
+
+    class LoopyRPC(FakeRPC):
+        def __init__(self, client_id):
+            super().__init__(client_id)
+            self.loop = FakeLoop()  # Presence() makes one...
+            made.append(self.loop)
+
+        def connect(self):
+            self.loop = FakeLoop()  # ...and connect() another
+            made.append(self.loop)
+            raise FileNotFoundError("Discord is not running")
+
+    dp = DiscordPresence("123", cover_upload=False, rpc_factory=LoopyRPC)
+    with pytest.raises(FileNotFoundError):
+        dp.connect()
+    assert len(made) == 2 and all(loop.closed for loop in made)
+
+
+def test_successful_connect_closes_only_the_orphaned_loop():
+    loops = {}
+
+    class LoopyRPC(FakeRPC):
+        def __init__(self, client_id):
+            super().__init__(client_id)
+            self.loop = loops.setdefault("init", FakeLoop())
+
+        def connect(self):
+            self.loop = loops.setdefault("live", FakeLoop())
+
+        def close(self):
+            raise OSError("pipe already gone")
+
+    dp = DiscordPresence("123", cover_upload=False, rpc_factory=LoopyRPC)
+    dp.connect()
+    assert loops["init"].closed and not loops["live"].closed
+    dp._drop_connection()  # close() failed, but the loop is still released
+    assert loops["live"].closed
