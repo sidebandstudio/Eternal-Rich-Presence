@@ -976,15 +976,33 @@ def test_synchronous_discovery_cannot_overrun_the_deadline(monkeypatch):
     releases it, which happens only after connect() has returned): connect()
     must give up at its deadline instead of waiting for it.
 
-    Whether connect() waited for discovery is decided by an event, not by
-    how long it took: discovery is still blocked when connect() returns. The
-    bound on connect()'s own duration is generous (a 0.3 s deadline against
-    a discovery that would block for 30 s), because a hosted CI runner once
-    paused this test for over 4 s while the rest of its run was normal."""
+    Nothing here is decided by a wall-clock margin, because a hosted CI
+    runner once paused this test for over 4 s while the rest of its run was
+    normal. The deadline is checked through the timeout connect() passes to
+    the attempt thread's join(): it must be the configured one. That
+    connect() gave up mid-discovery is decided by events: it raised
+    TimeoutError while discovery was still blocked."""
     import faulthandler
     import threading
+    import types
 
+    deadline = 0.3
     entered, release = threading.Event(), threading.Event()
+    joined, join_timeouts = threading.Event(), []
+
+    class RecordingThread(threading.Thread):
+        def join(self, timeout=None):
+            join_timeouts.append(timeout)
+            joined.set()
+            super().join(timeout)
+
+    # Only presence's threads record: the module sees a threading namespace
+    # whose Thread is the recording subclass.
+    monkeypatch.setattr(
+        presence_mod,
+        "threading",
+        types.SimpleNamespace(**{**vars(threading), "Thread": RecordingThread}),
+    )
 
     class BlockingDiscoveryRPC(FakeRPC):
         loop = None
@@ -994,12 +1012,12 @@ def test_synchronous_discovery_cannot_overrun_the_deadline(monkeypatch):
 
         async def handshake(self):
             entered.set()
-            release.wait(30)  # synchronous pipe discovery inside the coroutine
+            release.wait(60)  # synchronous pipe discovery inside the coroutine
 
         def close(self):
             self.closed = True
 
-    monkeypatch.setattr(DiscordPresence, "_HANDSHAKE_TIMEOUT", 0.3)
+    monkeypatch.setattr(DiscordPresence, "_HANDSHAKE_TIMEOUT", deadline)
     made = []
     dp = DiscordPresence(
         "123",
@@ -1018,12 +1036,19 @@ def test_synchronous_discovery_cannot_overrun_the_deadline(monkeypatch):
     caller = threading.Thread(target=connect, daemon=True, name="test-connect")
     try:
         caller.start()
-        caller.join(0.3 + 4.0)
+        assert joined.wait(30), "connect() never waited on its attempt thread"
+        # The caller waits for the attempt for exactly the configured deadline.
+        assert join_timeouts[0] == deadline
+        # A watchdog only, not the check: generous, so a paused runner passes.
+        caller.join(30)
         if caller.is_alive():
             faulthandler.dump_traceback(all_threads=True)  # where it is stuck
             pytest.fail("connect() is still waiting on a discovery that hasn't ended")
-        assert entered.is_set() and not release.is_set()  # returned mid-discovery
         assert outcome == [TimeoutError]
+        # connect() gave up mid-discovery: discovery is reached (the attempt
+        # thread may get there after the caller's deadline) and still blocked.
+        assert entered.wait(30), "the attempt never reached discovery"
+        assert not release.is_set() and dp._connecting.is_alive()
         # Only one attempt at a time: no pile-up of stuck discovery threads.
         with pytest.raises(DiscordConnectionError, match="still pending"):
             dp.connect()
