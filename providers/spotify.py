@@ -13,7 +13,7 @@ import threading
 import time
 
 from app_info import APP_NAME, DEFAULT_SPOTIFY_REDIRECT_URI
-from logger import get_logger
+from logger import get_logger, safe_error
 
 from .base import BaseProvider, TrackInfo
 
@@ -34,6 +34,17 @@ def _image_url(album_info: dict) -> str | None:
         return None
     url = (images[1] if len(images) > 1 else images[0]).get("url")
     return url if isinstance(url, str) and url.startswith("https://") else None
+
+
+def _api_error(exc: Exception) -> str:
+    """A Spotify error as log text: its type and HTTP status only.
+
+    spotipy's messages carry the request URL (a Listen Along search holds
+    the host's track), the server's diagnostic and OAuth error bodies."""
+    status = getattr(exc, "http_status", None)
+    if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+        return f"{type(exc).__name__} (HTTP {status})"
+    return type(exc).__name__
 
 
 def _has_retry_after(headers) -> bool:
@@ -178,7 +189,7 @@ class SpotifyProvider(BaseProvider):
                 os.makedirs(cache_dir, exist_ok=True)
                 return os.path.join(cache_dir, ".spotify_token_cache")
             except OSError as e:
-                log.debug("LOCALAPPDATA cache dir unavailable: %s", e)
+                log.debug("LOCALAPPDATA cache dir unavailable: %s", safe_error(e))
         fallback_dir = os.path.join(tempfile.gettempdir(), APP_NAME)
         os.makedirs(fallback_dir, exist_ok=True)
         return os.path.join(fallback_dir, ".spotify_token_cache")
@@ -206,7 +217,7 @@ class SpotifyProvider(BaseProvider):
             try:
                 usable = bool(auth.validate_token(auth.cache_handler.get_cached_token()))
             except Exception as e:
-                log.debug("Spotify cached-token validation failed: %s", e)
+                log.debug("Spotify cached-token validation failed: %s", _api_error(e))
                 if _is_expired_grant(e):
                     self._discard_token()
                 else:
@@ -224,7 +235,7 @@ class SpotifyProvider(BaseProvider):
         except Exception as e:
             self._sp = None
             self.last_error = "init_failed"
-            log.warning("Spotify init failed: %s", e)
+            log.warning("Spotify init failed: %s", _api_error(e))
 
     def _start_interactive_auth(self):
         """Run the browser sign-in once, on a daemon worker.
@@ -253,7 +264,7 @@ class SpotifyProvider(BaseProvider):
         try:
             os.remove(self._auth.cache_handler.cache_path)
         except (AttributeError, OSError) as e:
-            log.debug("Spotify token cache not removed: %s", e)
+            log.debug("Spotify token cache not removed: %s", safe_error(e))
 
     def _handle_api_error(self, e: Exception) -> bool:
         """Handle the Spotify errors that need more than a log line.
@@ -292,7 +303,7 @@ class SpotifyProvider(BaseProvider):
                 self.last_error = "init_failed"
         except Exception as e:
             self.last_error = "init_failed"
-            log.warning("Spotify interactive authorization failed: %s", e)
+            log.warning("Spotify interactive authorization failed: %s", _api_error(e))
 
     def get_now_playing(self) -> TrackInfo | None:
         if self._sp is None or time.monotonic() < self._rate_limited_until:
@@ -301,7 +312,7 @@ class SpotifyProvider(BaseProvider):
             return self._track_from_playback(self._sp.current_playback())
         except Exception as e:
             if not self._handle_api_error(e):
-                log.debug("Spotify get_now_playing: %s", e)
+                log.debug("Spotify get_now_playing: %s", _api_error(e))
             return None
 
     @staticmethod
@@ -377,15 +388,14 @@ class SpotifyProvider(BaseProvider):
                     self.last_error = "init_failed" if self._sp is None else "server_error"
                     return False
                 code = getattr(e, "http_status", None)
-                reason = getattr(e, "msg", str(e))
                 if code == 404:
-                    log.debug("search_and_play: HTTP 404 — no active device (%s)", reason)
+                    log.debug("search_and_play: HTTP 404 — no active device")
                     self.last_error = "no_active_device"
                 elif code == 403:
-                    log.debug("search_and_play: HTTP 403 — Premium required (%s)", reason)
+                    log.debug("search_and_play: HTTP 403 — Premium required")
                     self.last_error = "premium_required"
                 elif code in (500, 502, 503, 504):
-                    log.debug("search_and_play: HTTP %d — Spotify server error (%s)", code, reason)
+                    log.debug("search_and_play: Spotify server error: %s", _api_error(e))
                     self.last_error = "server_error"
                 else:
                     err = str(e).lower()
@@ -393,7 +403,7 @@ class SpotifyProvider(BaseProvider):
                         self.last_error = "no_active_device"
                     else:
                         self.last_error = f"playback_error_{code or 'unknown'}"
-                    log.debug("search_and_play: playback failed (HTTP %s) — %s", code, reason)
+                    log.debug("search_and_play: playback failed: %s", _api_error(e))
                 return False
 
             self.last_error = None
@@ -407,7 +417,7 @@ class SpotifyProvider(BaseProvider):
             if self._handle_api_error(e):
                 self.last_error = "init_failed" if self._sp is None else "server_error"
                 return False
-            log.warning("search_and_play failed: %s", e, exc_info=True)
+            log.warning("search_and_play failed: %s", _api_error(e))
             self.last_error = "unexpected_error"
             return False
 

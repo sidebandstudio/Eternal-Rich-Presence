@@ -13,6 +13,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pytest
+
 import logger  # noqa: E402
 from app_info import APP_NAME  # noqa: E402
 
@@ -90,3 +92,29 @@ def test_safe_error_trace_has_frames_but_not_the_message():
     assert first == "RuntimeError: boom <redacted>"
     assert rest[0] == "Traceback (most recent call last):"
     assert "_error" in text and "ZQXJ9931" not in text
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "{'client_secret': 'abc def SECRETVALUE', 'x': 1}",
+        '{"access_token": "SECRETVALUE", "token_type": "Bearer"}',
+        '{"refresh_token":"SECRETVALUE"}',
+        "SpotifyOAuth(client_secret='SECRET VALUE')",
+        "{'code': 'SECRETVALUE'}",
+        "{'password': 'it\\'s SECRETVALUE'}",
+        '{"Authorization": "Bearer SECRETVALUE"}',
+        "Authorization: Bearer SECRETVALUE",
+        "refresh_token=SECRETVALUE&x=1",
+        "cookie: SECRETVALUE",
+    ],
+)
+def test_safe_error_redacts_credential_key_value_pairs(message):
+    text = logger.safe_error(_error(f"request failed: {message} (more)"))
+    assert "SECRET" not in text and "VALUE" not in text
+    assert text.startswith("RuntimeError: request failed:")
+
+
+def test_safe_error_keeps_status_codes_and_error_names():
+    text = logger.safe_error(_error("{'status_code': 503, 'error': 'invalid_grant'}"))
+    assert "503" in text and "invalid_grant" in text

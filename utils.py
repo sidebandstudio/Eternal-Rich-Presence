@@ -28,7 +28,7 @@ from app_info import (
     DEFAULT_SPOTIFY_REDIRECT_URI,
     config_path,
 )
-from logger import get_logger
+from logger import get_logger, safe_error
 
 log = get_logger("erp.utils")
 
@@ -699,7 +699,7 @@ def upload_cover_art(thumbnail_bytes: bytes, gate=None) -> str | None:
             return None
         except urllib.error.HTTPError as e:
             # The body is not read: it would be outside the deadline.
-            log.debug("%s upload HTTP %d", host["name"], e.code)
+            log.debug("%s upload refused: %s", host["name"], safe_error(e))
         except Exception as e:
             log.debug("%s upload failed: %s", host["name"], type(e).__name__)
 
@@ -919,7 +919,7 @@ def _register_protocol(protocol: str, exe_path: str | None, silent: bool) -> boo
             winreg.SetValueEx(k, None, 0, winreg.REG_SZ, command)
         return True
     except OSError as e:
-        log.warning("%s:// registration failed: %s", protocol, e)
+        log.warning("%s:// registration failed: %s", protocol, safe_error(e))
         if not silent:
             print(f"{protocol}:// registration failed: {e}", file=sys.stderr)
         return False
@@ -992,7 +992,7 @@ def unregister_protocols(client_id: str = "") -> bool:
         try:
             _delete_key_tree(winreg.HKEY_CURRENT_USER, rf"SOFTWARE\Classes\{protocol}")
         except OSError as e:
-            log.warning("Unregistering %s:// failed: %s", protocol, e)
+            log.warning("Unregistering %s:// failed: %s", protocol, safe_error(e))
             ok = False
     return ok
 
@@ -1026,7 +1026,7 @@ def set_autostart(enabled: bool) -> bool:
                     pass
         return True
     except OSError as e:
-        log.warning("Autostart update failed: %s", e)
+        log.warning("Autostart update failed: %s", safe_error(e))
         return False
 
 

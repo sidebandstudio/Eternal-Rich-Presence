@@ -59,6 +59,9 @@ _fmt = logging.Formatter(
 )
 
 
+_DEPENDENCY_LOGGERS = ("spotipy", "urllib3", "requests", "pypresence", "asyncio")
+
+
 def _configure_base_logger() -> logging.Logger:
     base = logging.getLogger("erp")
     if base.handlers:
@@ -100,6 +103,14 @@ def _configure_base_logger() -> logging.Logger:
     ch.setFormatter(logging.Formatter("%(message)s"))
     base.addHandler(ch)
     base.propagate = False
+    # Dependencies log request URLs, parameters, bodies and server replies
+    # (spotipy logs every failed request with its query). They never get a
+    # handler, here or through the root logger, whatever level the app log
+    # is set to; what the app needs from them it logs itself, sanitised.
+    for name in _DEPENDENCY_LOGGERS:
+        dep = logging.getLogger(name)
+        dep.addHandler(logging.NullHandler())
+        dep.propagate = False
     return base
 
 
@@ -126,6 +137,25 @@ _SECRET_WORD = re.compile(
 )
 
 
+# A key that names a credential, quoted or bare, with its value: JSON
+# ("access_token": "..."), Python reprs ({'client_secret': '...'},
+# Foo(client_secret='...')) and key=value text. The value may be quoted
+# (spaces and escaped quotes included) or a bare run up to a delimiter.
+_SECRET_PAIR = re.compile(
+    # the key, optionally quoted
+    r"""(?i)(?<![\w-])(?P<q>['"]?)(?P<key>[\w-]*(?:secret|token|password|passwd"""
+    r"""|authorization|bearer|api[_-]?key|refresh|cookie)[\w-]*|code)(?P=q)"""
+    # the separator, then the value: a scheme and its credential, a quoted
+    # string (escapes included, closing quote optional), or a bare run
+    r"""(?P<sep>\s*[:=]\s*)(?:(?:bearer|basic)\s+\S+|'(?:\\.|[^'\\])*'?"""
+    r"""|"(?:\\.|[^"\\])*"?|[^\s,;}\])&]+)"""
+)
+
+
+def _redact_pairs(text: str) -> str:
+    return _SECRET_PAIR.sub(lambda m: f"{m['q']}{m['key']}{m['q']}{m['sep']}<redacted>", text)
+
+
 def _redact_word(word: str) -> str:
     if "://" in word or any(c in word for c in "?&="):
         return "<redacted>"  # a URL, query string or key=value pair
@@ -147,7 +177,7 @@ def safe_error(exc: BaseException, trace: bool = False) -> str:
     join link, a request URL with a token in it, or a multi-line server
     diagnostic. ``trace`` adds the stack frames (code locations and source
     lines only, never the message)."""
-    words = " ".join(_redact_word(w) for w in str(exc).split())
+    words = " ".join(_redact_word(w) for w in _redact_pairs(str(exc)).split())
     words = _SECRET_WORD.sub(lambda m: m[1] + m[2] + "<redacted>", words)
     message = "".join(
         c.encode("unicode_escape").decode("ascii") if unicodedata.category(c) == "Cc" else c

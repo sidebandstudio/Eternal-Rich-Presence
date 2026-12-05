@@ -9,7 +9,7 @@
 import time
 from dataclasses import replace
 
-from logger import get_logger
+from logger import get_logger, safe_error
 from providers.base import BaseProvider, TrackInfo
 
 log = get_logger("erp.manager")
@@ -46,12 +46,12 @@ class ProviderManager:
         for provider in self._providers:
             try:
                 track = provider.get_now_playing()
-            except Exception:
+            except Exception as e:
                 failed_providers.append(provider.name)
                 log.warning(
-                    "Provider %s failed while checking playback",
+                    "Provider %s failed while checking playback: %s",
                     provider.name,
-                    exc_info=True,
+                    safe_error(e, trace=True),
                 )
                 grace = self._grace_track(provider)
                 if grace is not None:

@@ -402,3 +402,58 @@ def test_503_without_retry_after_is_retried_next_poll(fake_spotipy):
     p.get_now_playing()
     p.get_now_playing()
     assert p._sp.calls == 2
+
+
+def test_real_spotipy_server_error_reaches_the_log_as_status_and_type_only():
+    """Final review, item 2: a loopback 503 through real spotipy put the
+    search URL (the host's track), the server's text and the exception
+    chain in the app log."""
+    import http.server
+    import logging
+    import threading
+
+    pytest.importorskip("spotipy")
+    import spotipy
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"error": {"status": 503, "message": "diagnostic MARKER-DIAG"}}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    records = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            records.append(self.format(record))
+
+    collector = Collect()
+    collector.setFormatter(logging.Formatter("%(name)s %(message)s"))
+    watched = [logging.getLogger("erp"), logging.getLogger()]
+    for target in watched:
+        target.addHandler(collector)
+    try:
+        p = SpotifyProvider("", "")  # not configured: no sign-in
+        p._sp = spotipy.Spotify(
+            auth="token", requests_session=spotify_mod._api_session(), requests_timeout=5
+        )
+        p._sp.prefix = f"http://127.0.0.1:{server.server_address[1]}/v1/"
+        assert p.search_and_play("MARKER-TITLE", "MARKER-ARTIST") is False
+    finally:
+        for target in watched:
+            target.removeHandler(collector)
+        server.shutdown()
+        server.server_close()
+    text = "\n".join(records)
+    assert "search_and_play failed: SpotifyException (HTTP 503)" in text
+    for leak in ("MARKER-DIAG", "127.0.0.1", "/v1/search", "Traceback", "MARKER-TITLE?"):
+        assert leak not in text
+    assert all(not r.startswith(("spotipy", "urllib3", "requests")) for r in records)

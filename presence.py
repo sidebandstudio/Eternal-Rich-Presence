@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from logger import get_logger
+from logger import get_logger, safe_error
 from providers.base import TrackInfo
 from utils import build_join_secret, lookup_itunes_catalog, public_url_ok, upload_cover_art
 
@@ -76,7 +76,7 @@ def _close_loops(*loops) -> None:
             if loop is not None and not loop.is_running():
                 loop.close()
         except Exception as e:
-            log.debug("Closing RPC event loop: %s", e)
+            log.debug("Closing RPC event loop: %s", safe_error(e))
 
 
 def _art_hash(cover_art) -> str | None:
@@ -322,11 +322,11 @@ class DiscordPresence:
                 rpc.clear(pid=os.getpid())
                 time.sleep(0.5)
             except Exception as e:
-                log.debug("RPC disconnect clear: %s", e)
+                log.debug("RPC disconnect clear: %s", safe_error(e))
             try:
                 rpc.close()
             except Exception as e:
-                log.debug("RPC disconnect close: %s", e)
+                log.debug("RPC disconnect close: %s", safe_error(e))
             _close_loops(getattr(rpc, "loop", None))
             self._reset_send_state()
             log.debug("RPC disconnected")
@@ -341,7 +341,7 @@ class DiscordPresence:
             try:
                 rpc.close()
             except Exception as e:
-                log.debug("RPC close after drop: %s", e)
+                log.debug("RPC close after drop: %s", safe_error(e))
             _close_loops(getattr(rpc, "loop", None))
             self._reset_send_state()
 
@@ -436,14 +436,20 @@ class DiscordPresence:
             if error is not None:
                 if not _is_payload_rejection(error):
                     log.error(
-                        "Discord RPC update failed: %s (track=%s)", error, details, exc_info=error
+                        "Discord RPC update failed: %s (track=%s)", safe_error(error), details
                     )
                     self._drop_connection()
-                    raise DiscordConnectionError(str(error)) from error
+                    raise DiscordConnectionError(
+                        f"Discord RPC update failed ({type(error).__name__})"
+                    ) from error
                 # Discord refused this payload but the pipe is fine: keep the
                 # connection and hold off until the next track or refresh,
                 # instead of reconnecting every poll.
-                log.warning("Discord rejected the presence update: %s (track=%s)", error, details)
+                log.warning(
+                    "Discord rejected the presence update: %s (track=%s)",
+                    safe_error(error),
+                    details,
+                )
 
             # Commit debounce state only once Discord answered (accepted or
             # refused), so a dead-pipe send is retried next poll instead of
@@ -492,7 +498,7 @@ class DiscordPresence:
             except Exception as e:
                 # A failed clear means the pipe is gone. Drop the handle so the
                 # poll loop reconnects instead of showing Connected forever.
-                log.debug("RPC clear failed, dropping connection: %s", e)
+                log.debug("RPC clear failed, dropping connection: %s", safe_error(e))
                 self._drop_connection()
 
     def _resolve_media(self, track: TrackInfo) -> tuple[str | None, dict, int]:

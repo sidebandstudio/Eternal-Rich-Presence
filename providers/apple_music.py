@@ -11,7 +11,7 @@ import threading
 import time
 from datetime import datetime
 
-from logger import get_logger
+from logger import get_logger, safe_error
 
 from .base import BaseProvider, TrackInfo
 
@@ -81,7 +81,7 @@ def _smtc_elapsed_since_update(timeline) -> float:
             return 0.0
         return max(0.0, elapsed)
     except Exception as e:
-        log.debug("_smtc_elapsed_since_update: %s", e)
+        log.debug("_smtc_elapsed_since_update: %s", safe_error(e))
         return 0.0
 
 
@@ -141,7 +141,7 @@ class AppleMusicProvider(BaseProvider):
             log.debug("Attached to running iTunes via COM")
             return itunes
         except Exception as e:
-            log.debug("iTunes COM not available (%s); re-probing later", e)
+            log.debug("iTunes COM not available (%s); re-probing later", safe_error(e))
             self._itunes_retry_at = now + self._ITUNES_REPROBE_INTERVAL
             return None
 
@@ -176,7 +176,7 @@ class AppleMusicProvider(BaseProvider):
         except Exception as e:
             # iTunes quit or the COM link died: drop the handle so SMTC takes
             # over on this very poll, and re-probe for iTunes later.
-            log.debug("iTunes COM poll failed (%s); falling back to SMTC", e)
+            log.debug("iTunes COM poll failed (%s); falling back to SMTC", safe_error(e))
             self._itunes = None
             self._itunes_retry_at = time.monotonic() + self._ITUNES_REPROBE_INTERVAL
             return None
@@ -202,7 +202,7 @@ class AppleMusicProvider(BaseProvider):
                     if all_s:
                         sessions = list(all_s)
                 except Exception as e:
-                    log.debug("SMTC get_sessions: %s", e)
+                    log.debug("SMTC get_sessions: %s", safe_error(e))
                 current = manager.get_current_session()
                 if current is not None:
                     sessions.insert(0, current)
@@ -255,7 +255,7 @@ class AppleMusicProvider(BaseProvider):
                                 if end is not None and hasattr(end, "total_seconds"):
                                     duration_sec = int(end.total_seconds()) or None
                         except Exception as e:
-                            log.debug("SMTC timeline/position: %s", e)
+                            log.debug("SMTC timeline/position: %s", safe_error(e))
 
                         # Re-reading the (up to 2 MiB) thumbnail stream every
                         # poll is wasted work while the track is unchanged.
@@ -281,11 +281,11 @@ class AppleMusicProvider(BaseProvider):
                         if playback_status_value == _PLAYBACK_PAUSED and paused_candidate is None:
                             paused_candidate = track_info
                     except Exception as e:
-                        log.debug("SMTC session props: %s", e)
+                        log.debug("SMTC session props: %s", safe_error(e))
                         continue
                 return paused_candidate
             except Exception as e:
-                log.debug("SMTC _fetch: %s", e)
+                log.debug("SMTC _fetch: %s", safe_error(e))
                 return None
 
         # One persistent loop thread services every SMTC fetch. Building and
@@ -296,7 +296,7 @@ class AppleMusicProvider(BaseProvider):
         try:
             loop = self._ensure_loop()
         except Exception as e:
-            log.debug("SMTC loop unavailable: %s", e)
+            log.debug("SMTC loop unavailable: %s", safe_error(e))
             return None
         future = asyncio.run_coroutine_threadsafe(_fetch(), loop)
         try:
@@ -306,7 +306,7 @@ class AppleMusicProvider(BaseProvider):
             log.debug("SMTC fetch exceeded 5s; returning last known state")
             return self._last_smtc
         except Exception as e:
-            log.debug("SMTC fetch error: %s", e)
+            log.debug("SMTC fetch error: %s", safe_error(e))
             return None
         self._last_smtc = result
         return result
@@ -350,8 +350,8 @@ class AppleMusicProvider(BaseProvider):
 
             return await asyncio.wait_for(_do_read(), timeout=3)
         except (TimeoutError, asyncio.CancelledError) as e:
-            log.debug("Thumbnail read timeout/cancel: %s", e)
+            log.debug("Thumbnail read timeout/cancel: %s", safe_error(e))
             return None
         except Exception as e:
-            log.debug("Thumbnail read failed: %s", e)
+            log.debug("Thumbnail read failed: %s", safe_error(e))
             return None
