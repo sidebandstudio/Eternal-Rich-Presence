@@ -704,6 +704,7 @@ def run_host_mode() -> int:
 
     def _poll_loop():
         idle_polls = 0
+        last_error = None
         while not stop_event.is_set():
             if not paused.is_set():
                 try:
@@ -726,10 +727,19 @@ def run_host_mode() -> int:
                                 # the presence doesn't stay stuck visible.
                                 dp.clear()
                     _refresh_tray_title(t)
+                    last_error = None
                 except DiscordConnectionError as e:
                     log.warning("Discord connection dropped, retrying: %s", e)
                 except Exception as e:
-                    log.warning("Poll error (will retry): %s", e, exc_info=True)
+                    # One traceback per distinct error: a persistent failure
+                    # used to log one every 5 s (~35 MB a day), rotating the
+                    # useful history out of the log within hours.
+                    error = f"{type(e).__name__}: {e}"
+                    if error != last_error:
+                        log.warning("Poll error (will retry): %s", e, exc_info=True)
+                    else:
+                        log.debug("Poll error repeated: %s", error)
+                    last_error = error
             idle_polls = idle_polls + 1 if mgr.state == "idle" else 0
             stop_event.wait(_next_poll_interval(mgr.state, idle_polls))
 
