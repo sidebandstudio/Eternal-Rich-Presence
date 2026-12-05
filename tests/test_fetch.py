@@ -22,6 +22,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import utils  # noqa: E402
 
+# Bounds on elapsed time compare a request's deadline with the unbounded
+# case each test sets up (a 60 s drip, a 10 s resolver stall). The slack is
+# wide so a loaded machine, or two test runs at once, can't fail them.
+SLACK = 4.0
+
 
 class Server:
     """Local TCP server; ``respond(conn, request_bytes)`` answers each
@@ -121,8 +126,8 @@ def test_slow_drip_response_cannot_outlive_the_deadline(server, respond):
     with pytest.raises(TimeoutError):
         utils._fetch(urllib.request.Request(s.url()), 1.0, 1024)
     # Each byte arrives well inside the socket timeout; only the total
-    # deadline ends this.
-    assert time.monotonic() - started < 2.0
+    # deadline ends this (the drip would last 60 s).
+    assert time.monotonic() - started < 1.0 + SLACK
 
 
 def test_gate_sends_the_request_only_when_it_says_so(server):
@@ -154,7 +159,7 @@ def test_lookup_gives_up_at_its_deadline(server, monkeypatch):
     monkeypatch.setattr(utils, "_LOOKUP_DEADLINE", 1.0)
     started = time.monotonic()
     assert utils.lookup_itunes_catalog("Song", "Band") is None
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < 1.0 + SLACK
 
 
 def test_upload_gives_up_at_its_deadline_and_honours_the_gate(server, monkeypatch):
@@ -167,7 +172,7 @@ def test_upload_gives_up_at_its_deadline_and_honours_the_gate(server, monkeypatc
     )
     started = time.monotonic()
     assert utils.upload_cover_art(b"\x89PNG\r\n\x1a\nart") is None
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < 1.0 + SLACK
     before = len(s.requests)
     assert utils.upload_cover_art(b"\x89PNG\r\n\x1a\nart", gate=lambda send: False) is None
     time.sleep(0.2)
@@ -194,18 +199,18 @@ def test_stalled_name_resolution_cannot_outlive_the_deadline(monkeypatch, server
         started = time.monotonic()
         with pytest.raises(TimeoutError):
             utils._fetch(urllib.request.Request("http://artwork.invalid/x"), 0.3, 1024)
-        # Timed waits can overshoot by a timer tick (~0.2 s seen on macOS);
-        # before the fix this waited for the resolver (10 s here).
-        assert time.monotonic() - started < 0.8
+        # Before the fix this waited for the resolver (10 s here).
+        assert time.monotonic() - started < 0.3 + SLACK
         # Stuck resolutions hold their slots; later requests fail at once
         # instead of starting more threads.
         with pytest.raises(TimeoutError):
             utils._fetch(urllib.request.Request("http://artwork.invalid/y"), 0.3, 1024)
-        started = time.monotonic()
+        resolvers = [t for t in threading.enumerate() if t.name == "erp-resolve"]
         with pytest.raises(TimeoutError, match="stalled"):
             utils._fetch(urllib.request.Request("http://artwork.invalid/z"), 5.0, 1024)
-        assert time.monotonic() - started < 0.1
-        resolvers = [t for t in threading.enumerate() if t.name == "erp-resolve"]
+        # Refused without a lookup: no third call, no new helper thread.
+        assert len(calls) == 2
+        assert [t for t in threading.enumerate() if t.name == "erp-resolve"] == resolvers
         assert len(resolvers) <= 2
     finally:
         release.set()
@@ -239,26 +244,39 @@ def test_stalled_connect_cannot_outlive_the_deadline(monkeypatch):
     started = time.monotonic()
     with pytest.raises((TimeoutError, OSError)):
         utils._fetch(urllib.request.Request("http://127.0.0.1:9/x"), 0.3, 1024)
-    assert time.monotonic() - started < 0.8
+    # What bounds it: each connect attempt waits at most the time left.
     assert seen and all(t <= 0.3 for t in seen)
+    assert time.monotonic() - started < 0.3 + SLACK
 
 
 def test_cancel_aborts_a_request_waiting_for_its_response(server):
-    hold = threading.Event()
+    received, hold = threading.Event(), threading.Event()
 
     def never_answer(conn, _req):
-        hold.wait(5)
+        received.set()
+        hold.wait(30)
 
     s = server(never_answer)
-    cancels = []
+    cancels, outcome = [], []
 
     def admit(cancel):
         cancels.append(cancel)
-        threading.Timer(0.2, cancel).start()
         return True
 
-    started = time.monotonic()
-    with pytest.raises(utils._NotAdmitted):
-        utils._fetch(urllib.request.Request(s.url()), 5.0, 1024, gate=admit)
-    assert time.monotonic() - started < 1.0
-    hold.set()
+    def fetch():
+        try:
+            utils._fetch(urllib.request.Request(s.url()), 30.0, 1024, gate=admit)
+            outcome.append("answered")
+        except Exception as e:
+            outcome.append(type(e))
+
+    worker = threading.Thread(target=fetch, daemon=True)
+    worker.start()
+    try:
+        assert received.wait(10)  # the request is out, waiting for an answer
+        cancels[0]()
+        worker.join(10)  # far less than the 30 s the host would hold it
+        assert not worker.is_alive()
+        assert outcome == [utils._NotAdmitted]
+    finally:
+        hold.set()
