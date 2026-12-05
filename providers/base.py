@@ -8,7 +8,6 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass
@@ -18,10 +17,15 @@ class TrackInfo:
     title: str = "Unknown"
     artist: str = "Unknown Artist"
     album: str = ""
-    position_sec: Optional[int] = None
-    duration_sec: Optional[int] = None
-    cover_art: Optional[bytes] = None
+    position_sec: int | None = None
+    duration_sec: int | None = None
+    cover_art: bytes | None = None
     is_playing: bool = True
+    # Public catalog URLs when the provider knows them (Spotify does). Discord
+    # fetches an https cover URL itself, so nothing has to be uploaded.
+    cover_url: str | None = None
+    track_url: str | None = None
+    artist_url: str | None = None
 
 
 class BaseProvider(ABC):
@@ -37,4 +41,4 @@ class BaseProvider(ABC):
     def name(self) -> str: ...
 
     @abstractmethod
-    def get_now_playing(self) -> Optional[TrackInfo]: ...
+    def get_now_playing(self) -> TrackInfo | None: ...

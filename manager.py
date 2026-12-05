@@ -8,9 +8,8 @@
 
 import time
 from dataclasses import replace
-from typing import Optional
 
-from logger import get_logger
+from logger import get_logger, safe_error
 from providers.base import BaseProvider, TrackInfo
 
 log = get_logger("erp.manager")
@@ -21,15 +20,15 @@ class ProviderManager:
 
     def __init__(self, providers: list[BaseProvider]):
         self._providers = providers
-        self._active: Optional[BaseProvider] = None
+        self._active: BaseProvider | None = None
         self._state = "idle"
         self._status_detail = "Waiting for music"
         # Last playing track and when it was seen, for the one-cycle grace.
-        self._last_playing: Optional[tuple[TrackInfo, float]] = None
+        self._last_playing: tuple[TrackInfo, float] | None = None
         self._grace_used = False
 
     @property
-    def active_provider(self) -> Optional[BaseProvider]:
+    def active_provider(self) -> BaseProvider | None:
         return self._active
 
     @property
@@ -40,19 +39,19 @@ class ProviderManager:
     def status_detail(self) -> str:
         return self._status_detail
 
-    def get_now_playing(self) -> Optional[TrackInfo]:
-        paused_provider: Optional[BaseProvider] = None
+    def get_now_playing(self) -> TrackInfo | None:
+        paused_provider: BaseProvider | None = None
         failed_providers: list[str] = []
 
         for provider in self._providers:
             try:
                 track = provider.get_now_playing()
-            except Exception:
+            except Exception as e:
                 failed_providers.append(provider.name)
                 log.warning(
-                    "Provider %s failed while checking playback",
+                    "Provider %s failed while checking playback: %s",
                     provider.name,
-                    exc_info=True,
+                    safe_error(e, trace=True),
                 )
                 grace = self._grace_track(provider)
                 if grace is not None:
@@ -86,7 +85,7 @@ class ProviderManager:
             self._status_detail = "Waiting for music"
         return None
 
-    def _grace_track(self, provider: BaseProvider) -> Optional[TrackInfo]:
+    def _grace_track(self, provider: BaseProvider) -> TrackInfo | None:
         """One-cycle grace: when the active provider throws once, keep showing
         the last playing track (position advanced) instead of blanking the
         presence for a transient hiccup. A second consecutive failure falls

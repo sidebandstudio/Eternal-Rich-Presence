@@ -1,5 +1,9 @@
 __pycache__/
 config.py
+# Settings backups and the atomic-write temp file can hold the Spotify secret.
+config.py.bak*
+config.py.*.bak
+config.py.tmp
 *.py[cod]
 *.pyo
 .env
