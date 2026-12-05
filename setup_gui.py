@@ -166,10 +166,14 @@ def run_setup_gui() -> bool:
 
     # Fit short/DPI-scaled displays: the form scrolls and the Save bar stays
     # pinned at the bottom, so nothing is ever clipped off-screen.
-    win_w = 620
-    win_h = min(760, root.winfo_screenheight() - 80)
-    sx = root.winfo_screenwidth() // 2 - win_w // 2
-    sy = max(0, root.winfo_screenheight() // 2 - win_h // 2)
+    # Under the DPI awareness main.py enables, Tk scales point-sized fonts
+    # but not pixel sizes, so the window grows with the display scale.
+    scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+    screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+    win_w = min(int(620 * scale), screen_w)
+    win_h = min(int(760 * scale), screen_h - 80)
+    sx = max(0, screen_w // 2 - win_w // 2)
+    sy = max(0, screen_h // 2 - win_h // 2)
     root.geometry(f"{win_w}x{win_h}+{sx}+{sy}")
 
     # resource_path also finds the icons inside a frozen build's _MEIPASS,
@@ -507,6 +511,8 @@ def run_setup_gui() -> bool:
         fg=_ACCENT,
         bg=_BG,
         anchor="w",
+        justify="left",
+        wraplength=560,
     )
     status_label.pack(fill="x", padx=30, pady=(0, 4))
 
@@ -581,6 +587,20 @@ def run_setup_gui() -> bool:
     )
     footer.pack(side="bottom", pady=(0, 12))
     footer.bind("<Button-1>", lambda _e: webbrowser.open(APP_REPO_URL))
+
+    # Wrap each label to its real width. The fixed wraplengths were wider
+    # than the cards they sit in, clipping the right edge even at 100%, and
+    # wrong at every other display scale.
+    def _autowrap(widget) -> None:
+        for child in widget.winfo_children():
+            if isinstance(child, tk.Label) and str(child.cget("wraplength")) not in ("", "0"):
+                child.bind(
+                    "<Configure>",
+                    lambda e, w=child: w.configure(wraplength=max(1, e.width - 4)),
+                )
+            _autowrap(child)
+
+    _autowrap(root)
 
     root.mainloop()
     return saved[0]

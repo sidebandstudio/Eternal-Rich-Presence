@@ -183,6 +183,21 @@ def _create_default_config() -> None:
         log.error("Failed to create config.py: %s", e)
 
 
+def _enable_dpi_awareness() -> None:
+    """Opt into system DPI awareness before the first window exists, so
+    Windows stops bitmap-stretching the setup window and message boxes
+    (blurry at 125% scaling and above). System-aware rather than
+    per-monitor, because Tk 8.6 doesn't handle WM_DPICHANGED; IDLE does the
+    same. Harmless if a manifest already set it."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception as e:
+            log.debug("DPI awareness unavailable: %s", e)
+
+
 def _msgbox(text: str, title: str = APP_NAME, info: bool = False) -> None:
     """Show a native Windows message box (works even with --noconsole)."""
     if info:
@@ -1156,6 +1171,7 @@ _BANNER = r"""
 
 
 def main() -> int:
+    _enable_dpi_awareness()
     if not getattr(sys, "frozen", False):
         print(_BANNER)
     log.info("%s starting (frozen=%s, dir=%s)", APP_NAME, getattr(sys, "frozen", False), _app_dir)
