@@ -21,15 +21,18 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import webbrowser
 
 # --noconsole builds set stdout/stderr to None; redirect to devnull so prints
 # don't crash the process.
+_HAS_CONSOLE = sys.stdout is not None
+# UTF-8: the locale codec raised UnicodeEncodeError on non-Latin paths.
 if sys.stdout is None:
-    sys.stdout = open(os.devnull, "w")
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
-    sys.stderr = open(os.devnull, "w")
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 _app_dir = (
     os.path.dirname(os.path.abspath(sys.executable))
@@ -39,7 +42,7 @@ _app_dir = (
 if _app_dir and _app_dir not in sys.path:
     sys.path.insert(0, _app_dir)
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 from app_info import (
     APP_AUTHOR,
@@ -52,6 +55,7 @@ from app_info import (
     DEFAULT_SPOTIFY_REDIRECT_URI,
     EMBEDDED_CLIENT_ID,
     PLACEHOLDER_CLIENT_ID,
+    is_valid_client_id,
 )
 from logger import get_log_path, get_logger
 
@@ -60,7 +64,9 @@ if TYPE_CHECKING:
 
 log = get_logger("erp.main")
 
-_ICON_NAME = "Apple_Music_Icon.png"
+# Bundled by build.ps1 as the "assets" folder; resource_path finds it in
+# _MEIPASS when frozen and in the repo when run from source.
+_TRAY_ICON = os.path.join("assets", "tray.png")
 _OWN_CONSOLE_ENV = "ETERNALRP_OWN_CONSOLE"
 POLL_INTERVAL_SEC = 5
 IDLE_POLL_INTERVAL_SEC = 20
@@ -105,11 +111,20 @@ def _acquire_single_instance() -> bool:
     connections fighting over the same presence."""
     global _single_instance_mutex
     try:
-        kernel32 = ctypes.windll.kernel32
+        from ctypes import wintypes
+
+        # use_last_error: ctypes captures GetLastError right after the call.
+        # Calling kernel32.GetLastError() separately can read a value that
+        # the interpreter already overwrote, letting a second instance start.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = kernel32.CreateMutexW(None, False, f"{APP_NAME}.SingleInstance")
+        last_error = ctypes.get_last_error()
         if not handle:
             return True  # can't tell — don't block startup over it
-        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        if last_error == 183:  # ERROR_ALREADY_EXISTS
             kernel32.CloseHandle(handle)
             return False
         _single_instance_mutex = handle  # keep the mutex alive for the process
@@ -117,6 +132,23 @@ def _acquire_single_instance() -> bool:
     except Exception as e:
         log.debug("Single-instance check unavailable: %s", e)
         return True
+
+
+def _release_single_instance() -> None:
+    """Drop the mutex early, so a restarted copy isn't turned away as a
+    duplicate while this process finishes exiting."""
+    global _single_instance_mutex
+    handle, _single_instance_mutex = _single_instance_mutex, None
+    if not handle:
+        return
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(handle)
+    except Exception as e:
+        log.debug("Releasing the single-instance mutex failed: %s", e)
 
 
 def _next_poll_interval(state: str, idle_polls: int) -> int:
@@ -151,6 +183,21 @@ def _create_default_config() -> None:
         log.error("Failed to create config.py: %s", e)
 
 
+def _enable_dpi_awareness() -> None:
+    """Opt into system DPI awareness before the first window exists, so
+    Windows stops bitmap-stretching the setup window and message boxes
+    (blurry at 125% scaling and above). System-aware rather than
+    per-monitor, because Tk 8.6 doesn't handle WM_DPICHANGED; IDLE does the
+    same. Harmless if a manifest already set it."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception as e:
+            log.debug("DPI awareness unavailable: %s", e)
+
+
 def _msgbox(text: str, title: str = APP_NAME, info: bool = False) -> None:
     """Show a native Windows message box (works even with --noconsole)."""
     if info:
@@ -166,23 +213,64 @@ def _msgbox(text: str, title: str = APP_NAME, info: bool = False) -> None:
         log.warning("MessageBox failed: %s", e)
 
 
-def _icon_path() -> Optional[str]:
+def _icon_path() -> str | None:
     """Resolve the tray icon image, checking PyInstaller bundle first."""
     from utils import resource_path
 
-    return resource_path(_ICON_NAME)
+    return resource_path(_TRAY_ICON)
 
 
-def _load_tray_icon() -> "Image.Image":
+def _load_tray_icon(path: str | None = None) -> "Image.Image":
+    """The tray image, or a generated stand-in if the file is missing or bad.
+
+    convert() forces the decode here: Image.open is lazy, so a truncated PNG
+    used to pass this check and then fail inside pystray, killing the tray."""
     from PIL import Image
 
-    path = _icon_path()
+    path = path or _icon_path()
     if path:
         try:
-            return Image.open(path)
+            with Image.open(path) as img:
+                return img.convert("RGBA")
         except Exception as e:
             log.warning("Could not load tray icon from %s: %s", path, e)
-    return Image.new("RGB", (64, 64), (252, 60, 68))
+    else:
+        log.warning("Tray icon %s not found; using a generated icon", _TRAY_ICON)
+    return Image.new("RGBA", (64, 64), (233, 69, 96, 255))
+
+
+def _clean_text(text: str) -> str:
+    """Replace control characters (newline, tab, ...) from track metadata
+    with spaces, so a title can't break the tooltip or menu layout."""
+    return "".join(" " if unicodedata.category(c) == "Cc" else c for c in str(text))
+
+
+def _fit_tooltip(text: str, limit: int = 127) -> str:
+    """Trim the tray tooltip to ``limit`` UTF-16 code units.
+
+    pystray copies it into NOTIFYICONDATAW.szTip, a fixed WCHAR[128]. Slicing
+    by code points let titles with emoji (two units each) overflow it, and
+    the resulting ValueError failed every tooltip update for that track."""
+    if len(text.encode("utf-16-le")) // 2 <= limit:
+        return text
+    out, units = [], 1  # one unit reserved for the ellipsis
+    for ch in text:
+        n = 2 if ord(ch) > 0xFFFF else 1
+        if units + n > limit:
+            break
+        out.append(ch)
+        units += n
+    return "".join(out) + "…"
+
+
+def _menu_text(text: str, limit: int = 64) -> str:
+    """Make provider/track text safe as a Win32 menu label: no control
+    characters, a bounded width, and '&' doubled so it isn't swallowed as a
+    keyboard mnemonic ("Simon & Garfunkel" showed as "Simon  Garfunkel")."""
+    text = _clean_text(text)
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text.replace("&", "&&")
 
 
 def _open_apple_music_search(track_name: str, artist_name: str) -> bool:
@@ -203,12 +291,31 @@ def _open_apple_music_search(track_name: str, artist_name: str) -> bool:
         return False
 
 
+def _restart_env() -> dict:
+    """Environment for relaunching ourselves.
+
+    A one-file PyInstaller child that inherits the parent's environment
+    reuses the parent's _MEIPASS extraction folder, which the parent deletes
+    as it exits, so the restarted app crashed on startup. The reset flag
+    (PyInstaller 6.9+) makes the child unpack its own copy; _MEIPASS2 is the
+    variable older bootloaders used."""
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False):
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        env.pop("_MEIPASS2", None)
+    return env
+
+
 def _restart_self() -> None:
     if getattr(sys, "frozen", False):
         args = [sys.executable]
     else:
         args = [sys.executable, os.path.abspath(__file__)]
-    subprocess.Popen(args, close_fds=True)
+    try:
+        subprocess.Popen(args, env=_restart_env(), close_fds=True)
+    except OSError as e:
+        log.error("Restart failed: %s", e)
+        _msgbox(f"{APP_NAME} couldn't restart itself. Please launch it again.")
 
 
 def _config_path() -> str:
@@ -239,10 +346,27 @@ def _open_path(path: str) -> None:
     os.startfile(path)
 
 
+def _open_in_editor(path: str) -> None:
+    """Open a text file for editing. os.startfile on config.py *runs* it
+    wherever Python owns the .py association (and asks "how do you want to
+    open this file?" elsewhere), so use Notepad, as the app's own messages
+    tell users to; the shell's "edit" verb is the fallback."""
+    try:
+        subprocess.Popen(["notepad.exe", path])
+    except OSError:
+        os.startfile(path, "edit")
+
+
+def _say(text: str) -> None:
+    """CLI output. The release exe is windowed, so print() goes nowhere;
+    without a console the text is shown in a message box instead."""
+    print(text)
+    if not _HAS_CONSOLE:
+        _msgbox(text, info=True)
+
+
 def _print_debug_paths() -> None:
-    print(f"app_dir={_app_dir}")
-    print(f"config={_config_path()}")
-    print(f"log={get_log_path()}")
+    _say(f"app_dir={_app_dir}\nconfig={_config_path()}\nlog={get_log_path()}")
 
 
 def _should_spawn_new_console(args: list[str]) -> bool:
@@ -275,6 +399,24 @@ def _config_bool(name: str, default: bool = True) -> bool:
         return bool(getattr(config, name, default))
     except Exception:
         return default
+
+
+def _configured_client_id() -> str:
+    """CLIENT_ID from config.py, normalized, or "" when missing, broken,
+    still the placeholder, or not a Discord id.
+
+    Catches everything: a hand-edited config.py with a syntax error must not
+    crash a CLI path, and the crash traceback would copy the offending line
+    of config.py, possibly the Spotify client secret, into the log."""
+    try:
+        from config import CLIENT_ID
+    except ImportError:
+        return ""
+    except Exception as e:
+        log.warning("config.py is unreadable (%s)", type(e).__name__)
+        return ""
+    cid = str(CLIENT_ID).strip() if CLIENT_ID is not None else ""
+    return cid if is_valid_client_id(cid) else ""
 
 
 def _build_spotify_provider():
@@ -326,7 +468,9 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
     position_sec = parsed["position_sec"]
 
     display = f"{track_name} by {artist_name}" if artist_name else track_name
-    log.info("[SYNC] Attempting to join %s at %ds", display, position_sec)
+    # %r: the title comes from a link anyone can craft, and a raw newline
+    # in it would forge extra log lines.
+    log.info("[SYNC] Attempting to join %r at %ds", display, position_sec)
 
     position_ms = position_sec * 1000
 
@@ -334,7 +478,7 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
         sp = spotify_provider if spotify_provider is not None else _build_spotify_provider()
         if sp is not None:
             if sp.search_and_play(track_name, artist_name, position_ms=position_ms):
-                log.info("Playback started on Spotify: %s at %ds", display, position_sec)
+                log.info("Playback started on Spotify: %r at %ds", display, position_sec)
                 return 0
             err = sp.last_error or ""
             # Transient Spotify states (no active device / server error) tell the
@@ -410,6 +554,17 @@ def run_host_mode() -> int:
         )
         return 0
 
+    try:
+        from utils import is_autostart_enabled, set_autostart
+
+        # Same self-heal as the protocol handlers: after the exe is moved or
+        # renamed, the Run entry still pointed at the old path and sign-in
+        # silently started nothing. Only an existing entry is rewritten.
+        if is_autostart_enabled():
+            set_autostart(True)
+    except Exception as e:
+        log.debug("Autostart refresh skipped: %s", e)
+
     setup_completed = False
     cfg_path = _config_path()
 
@@ -423,23 +578,12 @@ def run_host_mode() -> int:
     # Resolve and validate CLIENT_ID on a live path: a missing config, or one
     # still holding the placeholder, must trigger the setup GUI. (Previously this
     # check was unreachable, so a placeholder config silently failed to connect.)
-    try:
-        from config import CLIENT_ID
+    # An unquoted, garbage or syntactically broken CLIENT_ID (a plausible
+    # Notepad edit) routes into the setup GUI, which rewrites the file, rather
+    # than crashing every launch or failing silently in pypresence.
+    CLIENT_ID = _configured_client_id()
 
-        # str() + isdigit: an unquoted or garbage CLIENT_ID (a plausible
-        # Notepad edit) must route to setup, not fail silently in pypresence.
-        CLIENT_ID = str(CLIENT_ID).strip() if CLIENT_ID is not None else ""
-        needs_setup = not CLIENT_ID or CLIENT_ID == PLACEHOLDER_CLIENT_ID or not CLIENT_ID.isdigit()
-    except ImportError:
-        needs_setup = True
-    except Exception as e:
-        # A hand-edited config.py with a syntax error must route into the
-        # setup GUI (which rewrites the file), not crash every launch — the
-        # app itself tells users to edit config.py in Notepad.
-        log.warning("config.py is unreadable (%s); opening setup", e)
-        needs_setup = True
-
-    if needs_setup:
+    if not CLIENT_ID:
         log.info("Config missing or incomplete — launching setup GUI")
         try:
             from setup_gui import run_setup_gui
@@ -449,10 +593,8 @@ def run_host_mode() -> int:
                 return 1
             setup_completed = True
             _reload_config()
-            from config import CLIENT_ID
-
-            CLIENT_ID = str(CLIENT_ID).strip() if CLIENT_ID is not None else ""
-            if not CLIENT_ID or CLIENT_ID == PLACEHOLDER_CLIENT_ID:
+            CLIENT_ID = _configured_client_id()
+            if not CLIENT_ID:
                 _msgbox("Discord Client ID is still not set. Please try again.")
                 return 1
         except Exception as e:
@@ -539,6 +681,8 @@ def run_host_mode() -> int:
 
     stop_event = threading.Event()
     paused = threading.Event()
+    restart_requested = threading.Event()
+    setup_lock = threading.Lock()
     tray = None
 
     def _refresh_tray_title(current_track=None):
@@ -548,17 +692,19 @@ def run_host_mode() -> int:
             tip = f"{APP_NAME} | Paused"
         elif current_track:
             src = mgr.active_provider.name if mgr.active_provider else "Music"
-            tip = f"{APP_NAME} | {src}\n{current_track.title} — {current_track.artist}"
+            track = _clean_text(f"{current_track.title} — {current_track.artist}")
+            tip = f"{APP_NAME} | {src}\n{track}"
         elif mgr.state == "paused":
             tip = f"{APP_NAME} | Playback paused"
         elif mgr.state == "error":
             tip = f"{APP_NAME} | {mgr.status_detail}"
         else:
             tip = f"{APP_NAME} | Idle"
-        tray.title = tip[:127]
+        tray.title = _fit_tooltip(tip)
 
     def _poll_loop():
         idle_polls = 0
+        last_error = None
         while not stop_event.is_set():
             if not paused.is_set():
                 try:
@@ -581,10 +727,19 @@ def run_host_mode() -> int:
                                 # the presence doesn't stay stuck visible.
                                 dp.clear()
                     _refresh_tray_title(t)
+                    last_error = None
                 except DiscordConnectionError as e:
                     log.warning("Discord connection dropped, retrying: %s", e)
                 except Exception as e:
-                    log.warning("Poll error (will retry): %s", e, exc_info=True)
+                    # One traceback per distinct error: a persistent failure
+                    # used to log one every 5 s (~35 MB a day), rotating the
+                    # useful history out of the log within hours.
+                    error = f"{type(e).__name__}: {e}"
+                    if error != last_error:
+                        log.warning("Poll error (will retry): %s", e, exc_info=True)
+                    else:
+                        log.debug("Poll error repeated: %s", error)
+                    last_error = error
             idle_polls = idle_polls + 1 if mgr.state == "idle" else 0
             stop_event.wait(_next_poll_interval(mgr.state, idle_polls))
 
@@ -624,7 +779,7 @@ def run_host_mode() -> int:
             if paused.is_set():
                 return "Paused"
             if mgr.state == "error":
-                return mgr.status_detail
+                return _menu_text(mgr.status_detail)
             if mgr.state == "paused":
                 return "Playback paused"
             if t is None:
@@ -632,7 +787,7 @@ def run_host_mode() -> int:
             label = t.title
             if t.artist and t.artist != "Unknown Artist":
                 label += f" — {t.artist}"
-            return label
+            return _menu_text(label)
 
         def _provider_label(_item):
             p = mgr.active_provider
@@ -642,7 +797,7 @@ def run_host_mode() -> int:
             return "Discord: Connected" if dp.is_connected else "Discord: Disconnected"
 
         def _details_label(_item):
-            return mgr.status_detail
+            return _menu_text(mgr.status_detail)
 
         def on_toggle(_icon, _item):
             if paused.is_set():
@@ -680,6 +835,12 @@ def run_host_mode() -> int:
                 _msgbox(f"Log file:\n{get_log_path()}")
 
         def on_open_setup(_icon, _item):
+            # The setup window's Tk loop also pumps the tray's messages, so the
+            # menu stays clickable while it is open; a second Open Setup would
+            # nest another Tk root inside the first.
+            if not setup_lock.acquire(blocking=False):
+                log.info("Setup window is already open")
+                return
             try:
                 from setup_gui import run_setup_gui
 
@@ -690,7 +851,11 @@ def run_host_mode() -> int:
                         "Settings Saved",
                         info=True,
                     )
-                    _restart_self()
+                    # Relaunch only after teardown (see the end of this
+                    # function): spawning here raced the still-held
+                    # single-instance mutex, so the new copy reported
+                    # "already running" and exited, leaving no app at all.
+                    restart_requested.set()
                     stop_event.set()
                     _icon.stop()
             except Exception as e:
@@ -699,12 +864,14 @@ def run_host_mode() -> int:
                     "The setup window couldn't be opened.\n\n"
                     f"Check the log file for details:\n{get_log_path()}"
                 )
+            finally:
+                setup_lock.release()
 
         def on_open_config(_icon, _item):
             try:
                 if not os.path.isfile(_config_path()):
                     _create_default_config()
-                _open_path(_config_path())
+                _open_in_editor(_config_path())
             except Exception as e:
                 log.error("Could not open config file: %s", e, exc_info=True)
                 _msgbox(f"The config file couldn't be opened.\n\nPath:\n{_config_path()}")
@@ -936,14 +1103,21 @@ def run_host_mode() -> int:
         tray.run()
     except Exception as e:
         log.exception("System tray failed")
-        _msgbox(
-            f"System tray failed to start:\n{e}\n\nFalling back to console mode (Ctrl+C to quit)."
-        )
-        try:
-            while not stop_event.is_set():
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
+        if not _HAS_CONSOLE:
+            # The release exe has no console, so a console fallback left an
+            # invisible process broadcasting presence that only Task Manager
+            # could stop, while its mutex blocked every relaunch.
+            _msgbox(f"System tray failed to start:\n{e}\n\n{APP_NAME} will close.")
+        else:
+            _msgbox(
+                f"System tray failed to start:\n{e}\n\n"
+                "Falling back to console mode (Ctrl+C to quit)."
+            )
+            try:
+                while not stop_event.is_set():
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
 
     # --- teardown ---
     log.info("Shutting down")
@@ -954,17 +1128,17 @@ def run_host_mode() -> int:
     atexit.unregister(_cleanup)
     dp.disconnect()
 
+    if restart_requested.is_set():
+        _release_single_instance()
+        _restart_self()
+
     return 0
 
 
 def _clear_presence() -> int:
     """Connect to Discord RPC and forcibly clear any stuck activity."""
-    try:
-        from config import CLIENT_ID
-    except ImportError:
-        _msgbox("config.py with CLIENT_ID required.")
-        return 1
-    if not CLIENT_ID or CLIENT_ID == PLACEHOLDER_CLIENT_ID:
+    CLIENT_ID = _configured_client_id() or EMBEDDED_CLIENT_ID
+    if not CLIENT_ID:
         _msgbox("Set CLIENT_ID in config.py.")
         return 1
     try:
@@ -1018,6 +1192,7 @@ _BANNER = r"""
 
 
 def main() -> int:
+    _enable_dpi_awareness()
     if not getattr(sys, "frozen", False):
         print(_BANNER)
     log.info("%s starting (frozen=%s, dir=%s)", APP_NAME, getattr(sys, "frozen", False), _app_dir)
@@ -1027,12 +1202,15 @@ def main() -> int:
         log.info("Re-launching in a dedicated console window")
         return _spawn_in_new_console(args)
 
+    if args and _is_link_arg(args[0]):
+        return _run_link(args)
+
     if "--version" in args:
-        print(f"{APP_NAME} {APP_VERSION}")
+        _say(f"{APP_NAME} {APP_VERSION}")
         return 0
 
     if "--help" in args or "-h" in args:
-        print(_USAGE)
+        _say(_USAGE)
         return 0
 
     unknown = [a for a in args if a.startswith("-") and a not in _KNOWN_FLAGS]
@@ -1047,15 +1225,7 @@ def main() -> int:
         # would be recreated in the same breath they're removed.
         from utils import unregister_protocols
 
-        cid = EMBEDDED_CLIENT_ID
-        try:
-            from config import CLIENT_ID as _uc
-
-            if _uc and str(_uc) != PLACEHOLDER_CLIENT_ID:
-                cid = str(_uc)
-        except Exception:
-            pass
-        ok = unregister_protocols(cid)
+        ok = unregister_protocols(_configured_client_id() or EMBEDDED_CLIENT_ID)
         msg = (
             "Listen Along link handlers were removed for this Windows account."
             if ok
@@ -1076,9 +1246,9 @@ def main() -> int:
         log.warning("eternalrp:// registration error: %s", e)
 
     try:
-        from config import CLIENT_ID as _cid
-
-        if _cid and _cid != PLACEHOLDER_CLIENT_ID:
+        # Validated: the id becomes part of a registry key path.
+        _cid = _configured_client_id()
+        if _cid:
             from utils import register_discord_launch
 
             if register_discord_launch(_cid, silent=True):
@@ -1110,7 +1280,7 @@ def main() -> int:
         try:
             if not os.path.isfile(_config_path()):
                 _create_default_config()
-            _open_path(_config_path())
+            _open_in_editor(_config_path())
             return 0
         except Exception as e:
             log.error("Could not open config file: %s", e)
@@ -1133,13 +1303,39 @@ def main() -> int:
     if "--clear" in args:
         return _clear_presence()
 
-    for a in args:
-        if a.startswith("eternalrp://"):
-            return run_listener_mode(a)
-        secret = _extract_discord_join(a)
-        if secret:
-            return run_listener_mode(secret)
+    return run_host_mode()
 
+
+# Real join links are at most ~170 characters (a 128-char Discord secret plus
+# the discord-<id>://join/ wrapper); anything far longer is not one of ours.
+_MAX_LINK_LEN = 1024
+
+
+def _is_link_arg(arg: str) -> bool:
+    return arg.lower().startswith(("eternalrp:", "discord-"))
+
+
+def _run_link(args: list[str]) -> int:
+    """Handle a protocol-handler launch.
+
+    The link is attacker-controlled input. Windows runs the handler as
+    ``exe "%1"``, so the link is always the only argument; anything after it
+    can only come from a crafted link that broke out of the quoting, so it
+    is dropped, and flags such as --unregister-uri are never honored."""
+    link = args[0]
+    if len(args) > 1:
+        log.warning("Ignoring %d extra argument(s) after a link", len(args) - 1)
+    if len(link) > _MAX_LINK_LEN:
+        log.warning("Ignoring an oversized link (%d chars)", len(link))
+        return run_listener_mode("")  # reports the link as invalid
+    if link.lower().startswith("eternalrp:"):
+        # URI schemes are case-insensitive; the parser expects lowercase.
+        return run_listener_mode("eternalrp:" + link[len("eternalrp:") :])
+    secret = _extract_discord_join(link)
+    if secret:
+        return run_listener_mode(secret)
+    # Discord launching the app for a Join without a secret in the URL: the
+    # host's event listener receives the ACTIVITY_JOIN over IPC instead.
     return run_host_mode()
 
 

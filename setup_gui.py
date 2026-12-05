@@ -14,10 +14,9 @@ their Discord Client ID and optional Spotify credentials without
 touching a text editor.
 """
 
-import tkinter as tk
+import os
+import urllib.parse
 import webbrowser
-from tkinter import font as tkfont
-from typing import Optional
 
 from app_info import (
     APP_AUTHOR,
@@ -27,6 +26,7 @@ from app_info import (
     EMBEDDED_CLIENT_ID,
     PLACEHOLDER_CLIENT_ID,
     config_path,
+    is_valid_client_id,
 )
 from logger import get_logger
 from utils import read_config_values, render_config, resource_path, write_config_file
@@ -50,9 +50,9 @@ def _write_config(
     sp_id: str,
     sp_secret: str,
     sp_redirect: str,
-    auto_accept: Optional[bool] = None,
-    cover_upload: Optional[bool] = None,
-    cfg_path: Optional[str] = None,
+    auto_accept: bool | None = None,
+    cover_upload: bool | None = None,
+    cfg_path: str | None = None,
 ) -> str:
     """Write config.py and return the file path.
 
@@ -82,6 +82,54 @@ def _write_config(
     return cfg_path
 
 
+# Generous: real values are 32-character Spotify ids, short asset keys and
+# short URLs. The cap stops a stray multi-megabyte paste reaching config.py.
+_MAX_FIELD_LEN = 256
+
+_FIELD_LABELS = {
+    "ASSET_KEY": "Discord Art Asset Key",
+    "SPOTIFY_CLIENT_ID": "Spotify Client ID",
+    "SPOTIFY_CLIENT_SECRET": "Spotify Client Secret",
+    "SPOTIFY_REDIRECT_URI": "Spotify Redirect URI",
+}
+
+
+def _validate_fields(values: dict) -> str | None:
+    """Return the message for the first invalid field, or None if all pass.
+
+    ``values`` holds the stripped form text keyed by config name. Every field
+    is an ASCII identifier, key or URL; pasted spaces, line breaks, smart
+    quotes or other Unicode used to be saved as-is and then failed later,
+    out of sight, in pypresence or the Spotify sign-in.
+    """
+    cid = values["CLIENT_ID"]
+    if not cid or cid == PLACEHOLDER_CLIENT_ID:
+        return "Discord Client ID is required."
+    if not is_valid_client_id(cid):
+        return "Discord Client ID must be the 17-20 digit number from the Developer Portal."
+    if not values["ASSET_KEY"]:
+        return "Discord Art Asset Key is required."
+    for key, label in _FIELD_LABELS.items():
+        value = values[key]
+        if len(value) > _MAX_FIELD_LEN:
+            return f"{label} is too long."
+        if not (value.isascii() and value.isprintable()) or any(c.isspace() for c in value):
+            return f"{label} contains spaces or characters it can't have."
+    if bool(values["SPOTIFY_CLIENT_ID"]) != bool(values["SPOTIFY_CLIENT_SECRET"]):
+        return "Fill in both Spotify Client ID and Client Secret, or leave both blank."
+    redirect = values["SPOTIFY_REDIRECT_URI"]
+    # Blank is fine: the writer substitutes the default redirect URI.
+    if redirect:
+        parts = urllib.parse.urlsplit(redirect)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return "Spotify Redirect URI must start with http:// or https://"
+        try:
+            _ = parts.port  # raises ValueError for a non-numeric or out-of-range port
+        except ValueError:
+            return "Spotify Redirect URI has an invalid port."
+    return None
+
+
 def _load_existing() -> dict:
     """Current config values for prefilling the form (defaults when absent)."""
     values = read_config_values()
@@ -104,6 +152,11 @@ def _load_existing() -> dict:
 
 def run_setup_gui() -> bool:
     """Show the settings window. Returns True if the user saved valid config."""
+    # Imported here so the validation and config helpers above stay
+    # importable (and testable) on a Python without Tk.
+    import tkinter as tk
+    from tkinter import font as tkfont
+
     saved = [False]
 
     root = tk.Tk()
@@ -113,21 +166,32 @@ def run_setup_gui() -> bool:
 
     # Fit short/DPI-scaled displays: the form scrolls and the Save bar stays
     # pinned at the bottom, so nothing is ever clipped off-screen.
-    win_w = 620
-    win_h = min(760, root.winfo_screenheight() - 80)
-    sx = root.winfo_screenwidth() // 2 - win_w // 2
-    sy = max(0, root.winfo_screenheight() // 2 - win_h // 2)
+    # Under the DPI awareness main.py enables, Tk scales point-sized fonts
+    # but not pixel sizes, so the window grows with the display scale.
+    scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+    screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+    win_w = min(int(620 * scale), screen_w)
+    win_h = min(int(760 * scale), screen_h - 80)
+    sx = max(0, screen_w // 2 - win_w // 2)
+    sy = max(0, screen_h // 2 - win_h // 2)
     root.geometry(f"{win_w}x{win_h}+{sx}+{sy}")
 
+    # resource_path also finds the icons inside a frozen build's _MEIPASS,
+    # where the release exe ships the assets folder. A missing or unreadable
+    # icon only costs the window its icon. .ico is Windows-only in Tk, so the
+    # PNG is the fallback elsewhere.
     try:
-        # resource_path also finds the icon inside a frozen build's _MEIPASS,
-        # where the release exe actually ships it.
-        icon_path = resource_path("Apple_Music_Icon.png")
-        if icon_path:
-            _photo = tk.PhotoImage(file=icon_path)
-            root.iconphoto(True, _photo)
+        ico_path = resource_path(os.path.join("assets", "icon.ico"))
+        if not ico_path:
+            raise FileNotFoundError("assets/icon.ico")
+        root.iconbitmap(default=ico_path)
     except Exception:
-        pass
+        try:
+            png_path = resource_path(os.path.join("assets", "tray.png"))
+            if png_path:
+                root.iconphoto(True, tk.PhotoImage(master=root, file=png_path))
+        except Exception as e:
+            log.debug("Setup window icon unavailable: %s", e)
 
     # Fixed bottom bar (status + buttons + footer) packed first so it always
     # keeps its space; everything above lives in a scrollable canvas.
@@ -447,42 +511,25 @@ def run_setup_gui() -> bool:
         fg=_ACCENT,
         bg=_BG,
         anchor="w",
+        justify="left",
+        wraplength=560,
     )
     status_label.pack(fill="x", padx=30, pady=(0, 4))
 
     def _on_save():
-        cid = fields["CLIENT_ID"].get().strip() or EMBEDDED_CLIENT_ID
-        if not cid or cid == PLACEHOLDER_CLIENT_ID:
-            status_var.set("Discord Client ID is required.")
-            return
-        if not cid.isdigit():
-            status_var.set(
-                "Discord Client ID must be a number — copy it from the Developer Portal."
-            )
-            return
-        asset_key = fields["ASSET_KEY"].get().strip()
-        if not asset_key:
-            status_var.set("Discord Art Asset Key is required.")
-            return
-
-        sp_id = fields["SPOTIFY_CLIENT_ID"].get().strip()
-        sp_secret = fields["SPOTIFY_CLIENT_SECRET"].get().strip()
-        sp_redirect = fields["SPOTIFY_REDIRECT_URI"].get().strip()
-        spotify_values = [sp_id, sp_secret]
-        if any(spotify_values) and not all(spotify_values):
-            status_var.set("Fill in both Spotify Client ID and Client Secret, or leave both blank.")
-            return
-        # Blank is fine — the writer substitutes the default redirect URI.
-        if sp_redirect and not sp_redirect.startswith(("http://", "https://")):
-            status_var.set("Spotify Redirect URI must start with http:// or https://")
+        values = {key: entry.get().strip() for key, entry in fields.items()}
+        values["CLIENT_ID"] = values["CLIENT_ID"] or EMBEDDED_CLIENT_ID
+        error = _validate_fields(values)
+        if error:
+            status_var.set(error)
             return
         try:
             _write_config(
-                client_id=cid,
-                asset_key=asset_key,
-                sp_id=sp_id,
-                sp_secret=sp_secret,
-                sp_redirect=sp_redirect,
+                client_id=values["CLIENT_ID"],
+                asset_key=values["ASSET_KEY"],
+                sp_id=values["SPOTIFY_CLIENT_ID"],
+                sp_secret=values["SPOTIFY_CLIENT_SECRET"],
+                sp_redirect=values["SPOTIFY_REDIRECT_URI"],
                 auto_accept=auto_accept_var.get(),
                 cover_upload=cover_upload_var.get(),
             )
@@ -540,6 +587,20 @@ def run_setup_gui() -> bool:
     )
     footer.pack(side="bottom", pady=(0, 12))
     footer.bind("<Button-1>", lambda _e: webbrowser.open(APP_REPO_URL))
+
+    # Wrap each label to its real width. The fixed wraplengths were wider
+    # than the cards they sit in, clipping the right edge even at 100%, and
+    # wrong at every other display scale.
+    def _autowrap(widget) -> None:
+        for child in widget.winfo_children():
+            if isinstance(child, tk.Label) and str(child.cget("wraplength")) not in ("", "0"):
+                child.bind(
+                    "<Configure>",
+                    lambda e, w=child: w.configure(wraplength=max(1, e.width - 4)),
+                )
+            _autowrap(child)
+
+    _autowrap(root)
 
     root.mainloop()
     return saved[0]

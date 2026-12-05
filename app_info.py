@@ -23,7 +23,7 @@ APP_VERSION_DISPLAY = "2.0"
 
 APP_AUTHOR = "Ali Younes (@whoisaldo)"
 APP_REPO_URL = "https://github.com/sidebandstudio/Eternal-Rich-Presence"
-APP_SUPPORT_EMAIL = "Aliyounes@eternalreverse.com"
+APP_SUPPORT_EMAIL = "hello@sideband.studio"
 
 DEFAULT_ASSET_KEY = "apple_music"
 
@@ -61,3 +61,15 @@ def app_root() -> str:
 def config_path() -> str:
     """Canonical location of config.py (beside the exe / repo root)."""
     return os.path.join(app_root(), "config.py")
+
+
+def is_valid_client_id(value: object) -> bool:
+    """True for a plausible Discord application id: 17-20 ASCII digits.
+
+    Snowflakes are 64-bit, so never more than 20 digits, and every id issued
+    after Discord's first month has at least 17. ``str.isdigit`` alone also
+    accepts Unicode digits such as Arabic-Indic numerals or superscripts,
+    which passed the old check and then failed to connect.
+    """
+    text = str(value).strip() if value is not None else ""
+    return 17 <= len(text) <= 20 and text.isascii() and text.isdigit()
