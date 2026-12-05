@@ -36,6 +36,13 @@ def _image_url(album_info: dict) -> str | None:
     return url if isinstance(url, str) and url.startswith("https://") else None
 
 
+def _has_retry_after(headers) -> bool:
+    try:
+        return headers.get("Retry-After") is not None
+    except AttributeError:
+        return False
+
+
 def _retry_after_seconds(headers, default: float = 30.0, cap: float = 3600.0) -> float:
     """Seconds to wait from a 429's Retry-After header (bounded)."""
     try:
@@ -251,14 +258,16 @@ class SpotifyProvider(BaseProvider):
     def _handle_api_error(self, e: Exception) -> bool:
         """Handle the Spotify errors that need more than a log line.
 
-        Returns True when ``e`` was a rate limit (Spotify polling pauses for
-        Retry-After) or an expired sign-in (the token is discarded and the
+        Returns True when ``e`` was a rate limit, or a 503 that says when to
+        come back (Spotify polling pauses for Retry-After) or an expired sign-in (the token is discarded and the
         browser sign-in starts again), False for anything else.
         """
-        if getattr(e, "http_status", None) == 429:
-            wait = _retry_after_seconds(getattr(e, "headers", None))
+        status = getattr(e, "http_status", None)
+        headers = getattr(e, "headers", None)
+        if status == 429 or (status == 503 and _has_retry_after(headers)):
+            wait = _retry_after_seconds(headers)
             self._rate_limited_until = time.monotonic() + wait
-            log.warning("Spotify rate limit reached; pausing Spotify for %d s", wait)
+            log.warning("Spotify asked to wait (HTTP %d); pausing Spotify for %d s", status, wait)
             return True
         if _is_expired_grant(e):
             # Spotify refresh tokens expire six months after sign-in; retrying
