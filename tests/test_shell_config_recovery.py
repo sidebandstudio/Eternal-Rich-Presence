@@ -198,3 +198,49 @@ def test_link_launch_builds_spotify_without_a_browser_sign_in(tmp_path, monkeypa
     monkeypatch.setattr(providers.spotify, "SpotifyProvider", FakeSpotify)
     assert main.run_listener_mode("eternalrp://sync?track=Song&artist=A&pos=1") == 0
     assert built == [False]
+
+
+_WRITE_CALLS = {"write_text", "write_bytes"}  # shutil's copies: shutil is banned outright
+_TEMP_CALLS = {"mkstemp", "mkdtemp", "NamedTemporaryFile", "TemporaryFile", "SpooledTemporaryFile"}
+# The only files the shell itself opens for writing: os.devnull for a
+# windowed exe's missing stdout/stderr, and the logger's probe of its folder.
+_ALLOWED_OPEN_FOR_WRITE = {
+    ("main.py", "<module>"),
+    ("logger.py", "_configure_base_logger"),
+    ("logger.py", "_is_writable_dir"),
+}
+
+
+def test_shell_writes_no_config_backup_or_temp_file():
+    import ast
+
+    for name in SHELL_FILES:
+        with open(os.path.join(REPO, name), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        scopes = {}
+        for fn in ast.walk(tree):
+            if isinstance(fn, ast.FunctionDef):
+                for node in ast.walk(fn):
+                    scopes.setdefault(id(node), fn.name)
+        for node in ast.walk(tree):
+            where = f"{name}:{getattr(node, 'lineno', '?')}"
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                modules = [a.name for a in node.names] + [getattr(node, "module", "") or ""]
+                assert "shutil" not in modules, where
+                if name != "logger.py":  # logger uses it only to find a log folder
+                    assert "tempfile" not in modules, where
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            attr = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            assert attr not in _WRITE_CALLS | _TEMP_CALLS, where
+            if attr in ("replace", "rename") and getattr(func.value, "id", "") == "os":
+                pytest.fail(f"{where}: os.{attr}")
+            if attr == "open" and isinstance(func, ast.Name):
+                mode = node.args[1] if len(node.args) > 1 else None
+                mode = next((k.value for k in node.keywords if k.arg == "mode"), mode)
+                text = mode.value if isinstance(mode, ast.Constant) else "r"
+                if any(c in text for c in "wax+"):
+                    assert (name, scopes.get(id(node), "<module>")) in _ALLOWED_OPEN_FOR_WRITE, (
+                        where
+                    )
