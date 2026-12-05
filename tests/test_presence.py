@@ -1178,9 +1178,10 @@ def test_skipped_tracks_never_build_a_backlog(monkeypatch):
     factory = RPCFactory()
     dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
     dp.connect()
-    for i in range(200):
+    dp.update(track(title="Song 0", cover=b"thumb0"), "Apple Music")
+    assert _wait(lambda: len(calls) == 1)  # held open
+    for i in range(1, 200):
         dp.update(track(title=f"Song {i}", cover=b"thumb%d" % i), "Apple Music")
-    assert _wait(lambda: len(calls) == 1)
     with dp._media_lock:
         assert dp._media_next[0][0][0] == "Song 199"  # only the newest waits
         assert len(dp._media_pending) == 2  # the running job and the newest
@@ -1192,18 +1193,20 @@ def test_skipped_tracks_never_build_a_backlog(monkeypatch):
 
 def test_disconnect_stops_and_drains_the_worker(monkeypatch):
     release, calls = _held_lookup(monkeypatch)
-    already = len(_media_threads())
+    before = set(_media_threads())
     factory = RPCFactory()
     dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
     dp.connect()
     dp.update(track(title="A", cover=b"a"), "Apple Music")
+    assert _wait(lambda: len(calls) == 1)  # held open
+    (worker,) = set(_media_threads()) - before
     dp.update(track(title="B", cover=b"b"), "Apple Music")
-    assert _wait(lambda: len(calls) == 1)
     dp.disconnect()
     with dp._media_lock:
         assert dp._media_next is None and not dp._media_pending
     release.set()
-    assert _wait(lambda: len(_media_threads()) == already)  # the worker exits
+    worker.join(5)
+    assert not worker.is_alive()  # the worker exits
     assert [key[0] for key in calls] == ["A"]  # B never started
     assert dp._catalog_cache == {}  # the in-flight result was discarded
 
@@ -1215,8 +1218,8 @@ def test_a_job_that_waited_too_long_is_dropped(monkeypatch):
     dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
     dp.connect()
     dp.update(track(title="A", cover=b"a"), "Apple Music")
+    assert _wait(lambda: len(calls) == 1)  # held open
     dp.update(track(title="B", cover=b"b"), "Apple Music")
-    assert _wait(lambda: len(calls) == 1)
     presence_mod.time.sleep(0.3)
     release.set()
     assert _wait(lambda: not dp._media_pending)
