@@ -4,6 +4,10 @@
     pip install pillow resvg-py
     python tools/make_icons.py [--font PATH] [--font-index N]
 
+The committed files were made on macOS with resvg-py 0.5.0 and Pillow 13; the
+social preview is set in Avenir Next Demi Bold there, so regenerate it on macOS
+(or pass --font) to keep the lettering; the icons do not depend on a font.
+
 The mark is a vinyl record that borrows one idea from each service the app
 connects: the grooves are three stacked green arcs outlined in black (Spotify),
 the centre label is a white note on a red-pink gradient (Apple Music), and the
@@ -90,7 +94,7 @@ def _note(c: float, u: float) -> str:
 def mark_svg(small: bool = False) -> str:
     # Record radius, then the dot's radius and cut-out gap as fractions of it.
     r, rb, gap = (0.37 * S, 0.42, 0.20) if small else (0.293 * S, 0.30, 0.075)
-    rb, gap, dist = rb * r, gap * r, 0.92 * r
+    rb, gap, dist = rb * r, gap * r, (1.0 if small else 0.92) * r
     k = math.sqrt(0.5)
     c = S / 2 - (dist + rb - r) / 2 * k  # centre the record + dot group on the tile
     b = c + dist * k
@@ -100,7 +104,7 @@ def mark_svg(small: bool = False) -> str:
     else:
         grooves = "".join(
             _arc(c, rr * r, span, w * r, OUTLINE * r)
-            for rr, span, w in ((0.795, 60, 0.098), (0.615, 52, 0.086), (0.455, 42, 0.074))
+            for rr, span, w in ((0.857, 60, 0.098), (0.647, 52, 0.086), (0.447, 42, 0.074))
         )
         label_r = 0.32 * r
         note = _note(c, label_r * 0.98 / 100)
@@ -159,8 +163,8 @@ def main() -> None:
     ASSETS.mkdir(exist_ok=True)
 
     full, small = mark_svg(), mark_svg(small=True)
-    (ASSETS / "logo.svg").write_text(full, encoding="utf-8")
-    (ASSETS / "logo-small.svg").write_text(small, encoding="utf-8")
+    (ASSETS / "logo.svg").write_text(full, encoding="utf-8", newline="\n")
+    (ASSETS / "logo-small.svg").write_text(small, encoding="utf-8", newline="\n")
     render(full, 1024).save(ASSETS / "icon-1024.png")
     render(full, 256).save(ASSETS / "icon.png")
     render(small, 64).save(ASSETS / "tray.png")
