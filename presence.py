@@ -14,7 +14,7 @@ import uuid
 
 from logger import get_logger
 from providers.base import TrackInfo
-from utils import build_join_secret, upload_cover_art
+from utils import build_join_secret, lookup_itunes_catalog, public_url_ok, upload_cover_art
 
 log = get_logger("erp.presence")
 
@@ -76,10 +76,15 @@ class DiscordPresence:
     _REFRESH_INTERVAL = 30
     _SEEK_THRESHOLD = 5
     _UPLOAD_RETRY_INTERVAL = 60
-    # litterbox/0x0 uploads expire after 24h; refresh comfortably before that
+    # litterbox uploads expire after 24h; refresh comfortably before that
     # so long sessions never hand Discord a dead image URL.
     _COVER_URL_TTL = 23 * 3600
     _COVER_CACHE_MAX = 32
+    # iTunes Search allows ~20 calls/min: look each song up once, re-ask about
+    # a catalog miss hourly and about a failed (offline) lookup after a minute.
+    _CATALOG_MISS_TTL = 3600
+    _CATALOG_RETRY_INTERVAL = 60
+    _CATALOG_CACHE_MAX = 128
     # Optional update() kwargs, newest first: an older pypresence that rejects
     # a tier with TypeError gets it dropped for the rest of the session.
     _OPTIONAL_KW_TIERS = (
@@ -111,6 +116,8 @@ class DiscordPresence:
         # identical art, and entries expire with the host's 24h URL lifetime.
         self._cover_cache: dict = {}
         self._cover_fail_at: dict = {}
+        # (title, artist, album) -> (catalog links, valid_until)
+        self._catalog_cache: dict = {}
         self._last_update_time: float = 0.0
         self._locked_start: int | None = None
         self._unsupported_kw: set = set()
@@ -182,9 +189,10 @@ class DiscordPresence:
             self._reset_send_state()
 
     def update(self, track: TrackInfo, provider_name: str = ""):
-        # Resolve (and possibly upload) cover art before taking the lock, so a
-        # slow upload can't stall tray actions like Pause or Reconnect.
-        cover_url = self._resolve_cover(track.cover_art)
+        # Resolve cover art and links (catalog lookup, maybe an upload) before
+        # taking the lock, so slow network calls can't stall tray actions
+        # like Pause or Reconnect.
+        cover_url, links = self._resolve_media(track)
 
         title_raw = (track.title or "").strip() or "Unknown"
         artist_raw = (track.artist or "").strip() or "Unknown Artist"
@@ -196,7 +204,11 @@ class DiscordPresence:
         track_key = f"{details}|{state}|{large_text}"
 
         now = time.time()
-        pos = int(track.position_sec) if track.position_sec is not None else 0
+        pos = max(0, int(track.position_sec)) if track.position_sec is not None else 0
+        if track.duration_sec:
+            # A stale provider timeline can run past the end; a start time
+            # before (now - duration) would show a finished progress bar.
+            pos = min(pos, int(track.duration_sec))
         computed_start = int(now - pos) if track.position_sec is not None else None
 
         with self._lock:
@@ -236,6 +248,11 @@ class DiscordPresence:
                 large_image=cover_url if cover_url else self._asset_key,
                 large_text=large_text,
             )
+            # Clicking the title or artist opens its public catalog page.
+            if links["track_url"]:
+                update_kw["details_url"] = links["track_url"]
+            if links["artist_url"]:
+                update_kw["state_url"] = links["artist_url"]
             # Type 2 (Listening) shows "Listening to ..." with a progress bar
             # instead of "Playing <app name>"; status_display_type 2 puts the
             # track title, not the app name, in the member list (issue #8).
@@ -310,7 +327,51 @@ class DiscordPresence:
                 log.debug("RPC clear failed, dropping connection: %s", e)
                 self._drop_connection()
 
+    def _resolve_media(self, track: TrackInfo) -> tuple[str | None, dict]:
+        """Return (cover_url, {"track_url", "artist_url"}) for ``track``.
+
+        Cover art prefers a public URL Discord can fetch itself: the
+        provider's own (Spotify), then Apple's catalog. Only when neither
+        exists are the artwork bytes uploaded. With the cover-art toggle off
+        nothing is looked up or uploaded, and the static app icon is shown.
+        """
+        links = {"track_url": track.track_url, "artist_url": track.artist_url}
+        cover_url = None
+        if self._cover_upload:
+            if public_url_ok(track.cover_url):
+                cover_url = track.cover_url
+            else:
+                catalog = self._lookup_catalog(track)
+                for key in links:
+                    links[key] = links[key] or catalog.get(key)
+                cover_url = catalog.get("cover_url") or self._resolve_cover(track.cover_art)
+        return cover_url, {k: (v if public_url_ok(v) else None) for k, v in links.items()}
+
+    def _lookup_catalog(self, track: TrackInfo) -> dict:
+        title = (track.title or "").strip()
+        if not title or title == "Unknown":
+            return {}
+        key = (title, (track.artist or "").strip(), (track.album or "").strip())
+        now = time.time()
+        cached = self._catalog_cache.get(key)
+        if cached is not None and now < cached[1]:
+            return cached[0]
+
+        result = lookup_itunes_catalog(*key)
+        if result is None:
+            result, valid_until = {}, now + self._CATALOG_RETRY_INTERVAL
+        elif not result:
+            valid_until = now + self._CATALOG_MISS_TTL
+        else:
+            valid_until = float("inf")
+        self._catalog_cache.pop(key, None)
+        self._catalog_cache[key] = (result, valid_until)
+        if len(self._catalog_cache) > self._CATALOG_CACHE_MAX:
+            del self._catalog_cache[next(iter(self._catalog_cache))]
+        return result
+
     def _resolve_cover(self, cover_art: bytes | None) -> str | None:
+        """Upload path: last resort when no public artwork URL exists."""
         if not self._cover_upload:
             return None
         if not cover_art:

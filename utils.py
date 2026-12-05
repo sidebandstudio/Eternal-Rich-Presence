@@ -6,7 +6,9 @@
 # Free Software Foundation, either version 3 of the License, or (at your
 # option) any later version. See <https://www.gnu.org/licenses/> for details.
 
+import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -73,8 +75,11 @@ def render_config(
         "# Set to False to ignore join requests from people who click Join.\n"
         f"AUTO_ACCEPT_JOIN_REQUESTS = {bool(auto_accept_join_requests)!r}\n"
         "\n"
-        "# Privacy: upload album art to a public host so Discord can show it.\n"
-        "# Set to False to use the static app icon instead.\n"
+        "# Privacy: show album art in Discord. Public artwork URLs are used when\n"
+        "# they exist (Spotify's own; Apple Music titles are looked up by title and\n"
+        "# artist on Apple's iTunes Search). Only otherwise is the art uploaded to\n"
+        "# an expiring public image host. Set to False to use the static app icon\n"
+        "# and never look up or upload artwork.\n"
         f"COVER_ART_UPLOAD = {bool(cover_art_upload)!r}\n"
     )
 
@@ -287,6 +292,96 @@ def upload_cover_art(thumbnail_bytes: bytes) -> str | None:
 
     log.warning("Cover art upload failed (all hosts tried)")
     return None
+
+
+# Discord rejects the whole activity when an asset image or a details/state
+# link is longer than 256 characters, so longer URLs are dropped, never cut.
+_DISCORD_URL_MAX = 256
+
+
+def public_url_ok(url) -> bool:
+    """True for an https URL short enough for a Discord activity field."""
+    return isinstance(url, str) and url.startswith("https://") and len(url) <= _DISCORD_URL_MAX
+
+
+_ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
+_ITUNES_ART_SIZE = re.compile(r"/\d+x\d+bb\.")
+
+
+def _catalog_norm(text) -> str:
+    return " ".join(str(text or "").casefold().split())
+
+
+def _pick_itunes_result(results, title: str, artist: str, album: str = "") -> dict | None:
+    """Return the search result for this exact song, or None.
+
+    The title must match exactly (case/space-insensitive) and the artist must
+    overlap, so an unrelated song's artwork is never shown. A result from the
+    same album wins over the same song on another release.
+    """
+    want_title = _catalog_norm(title)
+    want_artist = _catalog_norm(artist)
+    want_album = _catalog_norm(album)
+    if not want_title or not isinstance(results, list):
+        return None
+    fallback = None
+    for r in results:
+        if not isinstance(r, dict) or _catalog_norm(r.get("trackName")) != want_title:
+            continue
+        got_artist = _catalog_norm(r.get("artistName"))
+        if want_artist and not (
+            got_artist and (want_artist in got_artist or got_artist in want_artist)
+        ):
+            continue
+        if want_album and _catalog_norm(r.get("collectionName")) == want_album:
+            return r
+        if fallback is None:
+            fallback = r
+    return fallback
+
+
+def _catalog_links(result: dict) -> dict:
+    """Extract Discord-safe public URLs from an iTunes Search result."""
+    art = result.get("artworkUrl100")
+    if isinstance(art, str):
+        # mzstatic serves any size from the same path; 100px looks blurry.
+        art = _ITUNES_ART_SIZE.sub("/512x512bb.", art, count=1)
+    links = {
+        "cover_url": art,
+        "track_url": result.get("trackViewUrl"),
+        "artist_url": result.get("artistViewUrl"),
+    }
+    return {k: (v if public_url_ok(v) else None) for k, v in links.items()}
+
+
+def lookup_itunes_catalog(title: str, artist: str, album: str = "") -> dict | None:
+    """Find public artwork and links for a song via Apple's keyless iTunes
+    Search API.
+
+    Returns a dict with ``cover_url``/``track_url``/``artist_url`` (any may be
+    None) on a match, ``{}`` when the catalog has no such song, and None when
+    the lookup itself failed (offline, throttled), so callers can retry later.
+    Only the title and artist are sent, to Apple.
+    """
+    title = (title or "").strip()
+    if not title:
+        return {}
+    term = f"{title} {(artist or '').strip()}".strip()
+    query = urllib.parse.urlencode(
+        {"term": term[:200], "media": "music", "entity": "song", "limit": 10}
+    )
+    req = urllib.request.Request(f"{_ITUNES_SEARCH_URL}?{query}")
+    req.add_header("User-Agent", f"{APP_NAME}/1.0")
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            # A search page is a few KB; cap the read against a broken proxy.
+            payload = json.loads(resp.read(512 * 1024).decode("utf-8", errors="replace"))
+    except Exception as e:
+        log.debug("iTunes catalog lookup failed: %s", e)
+        return None
+    results = payload.get("results") if isinstance(payload, dict) else None
+    match = _pick_itunes_result(results, title, artist, album)
+    return _catalog_links(match) if match else {}
 
 
 def _encode_within(text: str, max_encoded_len: int) -> str:

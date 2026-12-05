@@ -21,6 +21,11 @@ class TrackInfo:
     duration_sec: int | None = None
     cover_art: bytes | None = None
     is_playing: bool = True
+    # Public catalog URLs when the provider knows them (Spotify does). Discord
+    # fetches an https cover URL itself, so nothing has to be uploaded.
+    cover_url: str | None = None
+    track_url: str | None = None
+    artist_url: str | None = None
 
 
 class BaseProvider(ABC):

@@ -10,8 +10,6 @@ import os
 import re
 import tempfile
 import threading
-import time
-import urllib.request
 
 from app_info import APP_NAME, DEFAULT_SPOTIFY_REDIRECT_URI
 from logger import get_logger
@@ -19,6 +17,28 @@ from logger import get_logger
 from .base import BaseProvider, TrackInfo
 
 log = get_logger("erp.spotify")
+
+
+def _as_int(value) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _image_url(album_info: dict) -> str | None:
+    """Pick the ~300px album image (images[] is sorted largest first)."""
+    images = [i for i in (album_info.get("images") or []) if isinstance(i, dict)]
+    if not images:
+        return None
+    url = (images[1] if len(images) > 1 else images[0]).get("url")
+    return url if isinstance(url, str) and url.startswith("https://") else None
+
+
+def _spotify_url(obj: dict) -> str | None:
+    urls = obj.get("external_urls")
+    url = urls.get("spotify") if isinstance(urls, dict) else None
+    return url if isinstance(url, str) and url.startswith("https://") else None
 
 
 class SpotifyProvider(BaseProvider):
@@ -37,17 +57,12 @@ class SpotifyProvider(BaseProvider):
         self._client_secret = client_secret
         self._redirect_uri = redirect_uri
         self._sp = None
-        self._last_album_id: str | None = None
-        self._cached_cover: bytes | None = None
-        self._failed_album_id: str | None = None
-        self._cover_retry_at: float = 0.0
         self.last_error: str | None = None
         self._init_client()
 
     # Bound spotipy's transport so a flaky network or a 429 storm can't stall
     # the shared poll thread for long stretches.
     _CLIENT_KW = {"requests_timeout": 10, "retries": 1, "status_retries": 1}
-    _COVER_RETRY_INTERVAL = 60.0
 
     @property
     def name(self) -> str:
@@ -132,69 +147,42 @@ class SpotifyProvider(BaseProvider):
         if self._sp is None:
             return None
         try:
-            current = self._sp.current_playback()
-            if not current or not current.get("item"):
-                return None
-
-            item = current["item"]
-            title = item.get("name", "Unknown")
-            artists = item.get("artists", [])
-            artist = artists[0]["name"] if artists else "Unknown Artist"
-
-            album_info = item.get("album", {})
-            album = album_info.get("name", "")
-
-            progress_ms = current.get("progress_ms", 0) or 0
-            pos_sec = progress_ms // 1000
-            duration_ms = item.get("duration_ms") or 0
-
-            cover_art = self._fetch_cover(album_info)
-            is_playing = bool(current.get("is_playing"))
-
-            return TrackInfo(
-                title=title,
-                artist=artist,
-                album=album,
-                position_sec=pos_sec,
-                duration_sec=(duration_ms // 1000) or None,
-                cover_art=cover_art,
-                is_playing=is_playing,
-            )
+            return self._track_from_playback(self._sp.current_playback())
         except Exception as e:
             log.debug("Spotify get_now_playing: %s", e)
             return None
 
-    def _fetch_cover(self, album_info: dict) -> bytes | None:
-        album_id = album_info.get("id", "")
-        if album_id and album_id == self._last_album_id:
-            return self._cached_cover
-        # A transient CDN failure used to be cached as "no art" for the whole
-        # album; retry after a backoff instead of hammering it every poll.
-        now = time.monotonic()
-        if album_id and album_id == self._failed_album_id and now < self._cover_retry_at:
+    @staticmethod
+    def _track_from_playback(current) -> TrackInfo | None:
+        """Map a GET /me/player response to TrackInfo, tolerating missing or
+        mistyped fields (None for anything that is not a playable track)."""
+        if not isinstance(current, dict):
+            return None
+        item = current.get("item")
+        if not isinstance(item, dict):
             return None
 
-        data = None
-        images = album_info.get("images", [])
-        if images:
-            # images[] is sorted largest-first; the ~300px rendition is plenty
-            # for Discord's render and quarters the download + re-upload.
-            img_url = (images[1] if len(images) > 1 else images[0]).get("url", "")
-            if img_url:
-                try:
-                    with urllib.request.urlopen(img_url, timeout=5) as resp:
-                        data = resp.read()
-                except Exception as e:
-                    log.debug("Spotify cover fetch failed: %s", e)
+        artists = [a for a in (item.get("artists") or []) if isinstance(a, dict)]
+        first_artist = artists[0] if artists else {}
+        album_info = item.get("album")
+        if not isinstance(album_info, dict):
+            album_info = {}
 
-        if data is not None:
-            self._last_album_id = album_id
-            self._cached_cover = data
-            self._failed_album_id = None
-            return data
-        self._failed_album_id = album_id
-        self._cover_retry_at = now + self._COVER_RETRY_INTERVAL
-        return None
+        progress_ms = _as_int(current.get("progress_ms"))
+        duration_ms = _as_int(item.get("duration_ms"))
+        return TrackInfo(
+            title=str(item.get("name") or "Unknown"),
+            artist=str(first_artist.get("name") or "Unknown Artist"),
+            album=str(album_info.get("name") or ""),
+            position_sec=progress_ms // 1000,
+            duration_sec=(duration_ms // 1000) or None,
+            is_playing=bool(current.get("is_playing")),
+            # Spotify's CDN URLs are public: Discord fetches the art itself,
+            # so the image is never downloaded or re-uploaded here.
+            cover_url=_image_url(album_info),
+            track_url=_spotify_url(item),
+            artist_url=_spotify_url(first_artist),
+        )
 
     def search_and_play(self, track: str, artist: str = "", position_ms: int = 0) -> bool:
         """Search for a track on Spotify and start playback on the active device.
