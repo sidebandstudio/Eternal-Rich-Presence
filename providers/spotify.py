@@ -258,9 +258,10 @@ class SpotifyProvider(BaseProvider):
     def _handle_api_error(self, e: Exception) -> bool:
         """Handle the Spotify errors that need more than a log line.
 
-        Returns True when ``e`` was a rate limit, or a 503 that says when to
-        come back (Spotify polling pauses for Retry-After) or an expired sign-in (the token is discarded and the
-        browser sign-in starts again), False for anything else.
+        Returns True when ``e`` was a rate limit or a 503 that says when to
+        come back (Spotify polling pauses for Retry-After), or an expired
+        sign-in (the token is discarded and the browser sign-in starts
+        again); False for anything else.
         """
         status = getattr(e, "http_status", None)
         headers = getattr(e, "headers", None)
