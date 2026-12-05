@@ -528,9 +528,12 @@ def run_setup_gui() -> bool:
     tk.Label(
         privacy_card,
         text=(
-            "These control what leaves your machine. Album art is uploaded to a "
-            "public image host so Discord can display it; join requests come from "
-            "anyone who clicks Join on your presence."
+            "These control what leaves your machine. Album art: Discord gets the "
+            "track's public artwork link from Spotify or Apple's catalogue when one "
+            "exists; only otherwise is the image uploaded to litterbox, which deletes "
+            "it after 24 hours. Turned off, there is no lookup and no upload, and the "
+            "app icon is shown instead. Join requests come from anyone who clicks "
+            "Join on your presence."
         ),
         font=small_font,
         fg=_FG_DIM,
@@ -554,7 +557,9 @@ def run_setup_gui() -> bool:
             font=small_font,
         ).pack(anchor="w", padx=16, pady=(0, 4))
 
-    _privacy_check("Upload album art to a public host (live cover art)", cover_upload_var)
+    _privacy_check(
+        "Show album art (catalogue link, or a 24-hour litterbox upload)", cover_upload_var
+    )
     _privacy_check('Auto-accept Discord "Listen Along" join requests', auto_accept_var)
     tk.Frame(privacy_card, bg=_BG_FIELD, height=8).pack()
 

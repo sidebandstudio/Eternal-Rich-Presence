@@ -1104,7 +1104,7 @@ def run_host_mode() -> int:
                     _msgbox(_UNREADABLE_CONFIG_MSG)
                     return
                 dp.set_cover_upload(new_value)
-                log.info("Cover art upload %s", "enabled" if new_value else "disabled")
+                log.info("Album art %s", "enabled" if new_value else "disabled")
             except Exception as e:
                 log.error("Could not update COVER_ART_UPLOAD: %s", type(e).__name__)
                 _msgbox("The setting couldn't be saved. Check the log for details.")
@@ -1216,7 +1216,7 @@ def run_host_mode() -> int:
         settings_menu = pystray.Menu(
             pystray.MenuItem("Start with Windows", on_toggle_autostart, checked=_autostart_checked),
             pystray.MenuItem(
-                "Upload Album Art", on_toggle_cover_upload, checked=_cover_upload_checked
+                "Show Album Art", on_toggle_cover_upload, checked=_cover_upload_checked
             ),
             pystray.MenuItem(
                 "Auto-Accept Join Requests", on_toggle_auto_accept, checked=_auto_accept_checked
