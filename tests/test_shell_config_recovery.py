@@ -173,3 +173,28 @@ def test_setup_writer_reads_only_through_the_core_reader(damaged, log_text):
     assert vals["COVER_ART_UPLOAD"] is False and vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False
     assert sorted(os.listdir(damaged.parent)) == ["config.py", "config.py.bak"]
     assert SECRET not in log_text()
+
+
+def test_link_launch_builds_spotify_without_a_browser_sign_in(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.py"
+    cfg.write_text(
+        utils.render_config(client_id="1", spotify_client_id="a", spotify_client_secret="b"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(main, "_config_path", lambda: str(cfg))
+    built = []
+
+    class FakeSpotify:
+        last_error = None
+
+        def __init__(self, client_id, secret, redirect, interactive=True):
+            built.append(interactive)
+
+        def search_and_play(self, track, artist, position_ms=0):
+            return True
+
+    import providers.spotify
+
+    monkeypatch.setattr(providers.spotify, "SpotifyProvider", FakeSpotify)
+    assert main.run_listener_mode("eternalrp://sync?track=Song&artist=A&pos=1") == 0
+    assert built == [False]

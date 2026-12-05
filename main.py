@@ -652,7 +652,13 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
     position_ms = position_sec * 1000
 
     try:
-        sp = spotify_provider if spotify_provider is not None else _build_spotify_provider()
+        # A link launch never starts a browser sign-in: the user clicked a
+        # friend's link, not "connect Spotify". Host mode signs in.
+        sp = (
+            spotify_provider
+            if spotify_provider is not None
+            else _build_spotify_provider(interactive=False)
+        )
         if sp is not None:
             if sp.search_and_play(track_name, artist_name, position_ms=position_ms):
                 log.info(
