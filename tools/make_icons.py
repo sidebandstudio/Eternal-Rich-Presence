@@ -5,13 +5,13 @@
     python tools/make_icons.py [--font PATH] [--font-index N]
 
 The mark is a vinyl record that borrows one idea from each service the app
-connects: the grooves are three stacked arcs (Spotify), the centre label is a
-white note on a red-pink gradient (Apple Music), and the tile colour and the
-status dot cut into the record's edge come from Discord. It is drawn here as
+connects: the grooves are three stacked green arcs outlined in black (Spotify),
+the centre label is a white note on a red-pink gradient (Apple Music), and the
+status dot cut into the record's edge is a blurple face (Discord). It is drawn here as
 SVG, which is the source of truth (assets/logo.svg, assets/logo-small.svg);
 every PNG and the ICO are rendered from those two files. At 48 px and below
-the grooves and the note turn to mush, so those sizes use the small mark: a
-bigger record, one groove, a plain label and a heavier dot.
+the grooves, the note and the face turn to mush, so those sizes use the small
+mark: a bigger record, one groove, a plain label and a heavier, plain dot.
 """
 
 from __future__ import annotations
@@ -27,12 +27,14 @@ from PIL import Image, ImageDraw, ImageFont
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 S = 1024  # viewBox
-TILE = "#5865F2"  # Discord blurple
-DISC = "#0C0C0C"
+INK = "#0C0C0C"  # tile, groove outlines and the cut-out around the dot
+DISC = "#FFF3DD"
 GROOVE = "#1ED760"  # Spotify green
+OUTLINE = 0.032  # black outline around each groove, as a fraction of the record radius
 LABEL = ("#FB5C74", "#FA233B")  # Apple Music style red-pink, top to bottom
 NOTE = "#FFFFFF"
-DOT = "#FFFFFF"
+DOT = "#5865F2"  # Discord blurple
+EYES = "#FFFFFF"
 ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 SMALL_MAX = 48  # sizes at or below this use the small mark
 FONTS = (  # (path, ttc index) tried in order for the social preview
@@ -52,13 +54,16 @@ def _squircle() -> str:
     return "M" + " L".join(pts) + "Z"
 
 
-def _arc(cx: float, r: float, half_span: float, width: float) -> str:
-    """A groove: a round-capped arc centred on the record, leaning 10 degrees left of top."""
+def _arc(cx: float, r: float, half_span: float, width: float, outline: float) -> str:
+    """A groove: a round-capped green arc with a black outline, centred on the record and
+    leaning 10 degrees left of top."""
     a1, a2 = (math.radians(-100 + d) for d in (-half_span, half_span))
     x1, y1, x2, y2 = (cx + r * f(a) for a in (a1, a2) for f in (math.cos, math.sin))
-    return (
-        f'<path d="M{x1:.1f} {y1:.1f} A{r:.1f} {r:.1f} 0 0 1 {x2:.1f} {y2:.1f}" fill="none" '
-        f'stroke="{GROOVE}" stroke-width="{width:.1f}" stroke-linecap="round"/>'
+    d = f"M{x1:.1f} {y1:.1f} A{r:.1f} {r:.1f} 0 0 1 {x2:.1f} {y2:.1f}"
+    return "".join(
+        f'<path d="{d}" fill="none" stroke="{colour}" stroke-width="{w:.1f}" '
+        'stroke-linecap="round"/>'
+        for colour, w in ((INK, width + 2 * outline), (GROOVE, width))
     )
 
 
@@ -90,15 +95,20 @@ def mark_svg(small: bool = False) -> str:
     c = S / 2 - (dist + rb - r) / 2 * k  # centre the record + dot group on the tile
     b = c + dist * k
     if small:
-        grooves = _arc(c, 0.66 * r, 52, 0.17 * r)
-        label_r, note = 0.30 * r, ""
+        grooves = _arc(c, 0.66 * r, 52, 0.15 * r, 1.3 * OUTLINE * r)
+        label_r, note, eyes = 0.30 * r, "", ""
     else:
         grooves = "".join(
-            _arc(c, rr * r, span, w * r)
+            _arc(c, rr * r, span, w * r, OUTLINE * r)
             for rr, span, w in ((0.795, 60, 0.098), (0.615, 52, 0.086), (0.455, 42, 0.074))
         )
         label_r = 0.32 * r
         note = _note(c, label_r * 0.98 / 100)
+        eyes = "".join(
+            f'<ellipse cx="{b + side * 0.36 * rb:.1f}" cy="{b + 0.04 * rb:.1f}" '
+            f'rx="{0.17 * rb:.1f}" ry="{0.2125 * rb:.1f}" fill="{EYES}"/>'
+            for side in (-1, 1)
+        )
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {S} {S}" role="img" '
         'aria-label="EternalRichPresence">'
@@ -106,10 +116,10 @@ def mark_svg(small: bool = False) -> str:
         f'<stop offset="0" stop-color="{LABEL[0]}"/><stop offset="1" stop-color="{LABEL[1]}"/>'
         f'</linearGradient><mask id="cut"><rect width="{S}" height="{S}" fill="#fff"/>'
         f'<circle cx="{b:.1f}" cy="{b:.1f}" r="{rb + gap:.1f}" fill="#000"/></mask></defs>'
-        f'<path d="{_squircle()}" fill="{TILE}"/>'
+        f'<path d="{_squircle()}" fill="{INK}"/>'
         f'<g mask="url(#cut)"><circle cx="{c:.1f}" cy="{c:.1f}" r="{r:.1f}" fill="{DISC}"/>'
         f'{grooves}<circle cx="{c:.1f}" cy="{c:.1f}" r="{label_r:.1f}" fill="url(#label)"/>'
-        f'{note}</g><circle cx="{b:.1f}" cy="{b:.1f}" r="{rb:.1f}" fill="{DOT}"/></svg>\n'
+        f'{note}</g><circle cx="{b:.1f}" cy="{b:.1f}" r="{rb:.1f}" fill="{DOT}"/>{eyes}</svg>\n'
     )
 
 
@@ -126,7 +136,7 @@ def load_font(path: str | None, index: int, size: int) -> ImageFont.FreeTypeFont
 
 
 def social_preview(full: str, font: str | None, index: int) -> Image.Image:
-    im = Image.new("RGBA", (1280, 640), (19, 19, 22, 255))
+    im = Image.new("RGBA", (1280, 640), (30, 31, 38, 255))
     im.alpha_composite(render(full, 300), (110, 170))
     d = ImageDraw.Draw(im)
     x, max_w = 470, 1280 - 470 - 90
