@@ -756,3 +756,14 @@ def test_default_worker_resolves_off_the_poll_thread(monkeypatch):
     assert factory.last.updates[-1]["large_image"] == APPLE_FOUND["cover_url"]
     assert seen_threads == ["presence-media"]
 
+
+def test_payload_never_carries_buttons_with_a_join_secret(monkeypatch):
+    # Discord rejects an activity with both ("secrets cannot currently be
+    # sent with buttons"); this app sends a join secret on every update.
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: APPLE_FOUND)
+    for cover_upload in (False, True):
+        dp, factory = make_dp(cover_upload=cover_upload)
+        dp.update(track(duration=200, cover=b"x", track_url="https://open.spotify.com/t"), "S")
+        kw = factory.last.updates[-1]
+        assert kw["join"]
+        assert "buttons" not in kw
