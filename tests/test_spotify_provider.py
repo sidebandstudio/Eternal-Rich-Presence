@@ -155,6 +155,14 @@ def _loopback_server(handler):
     return Server(("127.0.0.1", 0), handler)
 
 
+def _loopback_session():
+    """The provider's API session, ignoring the machine's proxy settings:
+    the fake server is on 127.0.0.1."""
+    session = spotify_mod._api_session()
+    session.trust_env = False
+    return session
+
+
 def make_provider(fake_spotipy, token=True, **kw):
     if token:
         fake_spotipy["token_file"].parent.mkdir(parents=True, exist_ok=True)
@@ -331,9 +339,7 @@ def test_retry_after_is_not_slept_in_the_transport(status):
     hits = []
     server = _serve(status, hits)
     try:
-        sp = spotipy.Spotify(
-            auth="token", requests_session=spotify_mod._api_session(), requests_timeout=5
-        )
+        sp = spotipy.Spotify(auth="token", requests_session=_loopback_session(), requests_timeout=5)
         sp.prefix = f"http://127.0.0.1:{server.server_address[1]}/v1/"
         errors = []
 
@@ -457,7 +463,7 @@ def test_real_spotipy_server_error_reaches_the_log_as_status_and_type_only():
     try:
         p = SpotifyProvider("", "")  # not configured: no sign-in
         p._sp = spotipy.Spotify(
-            auth="token", requests_session=spotify_mod._api_session(), requests_timeout=5
+            auth="token", requests_session=_loopback_session(), requests_timeout=5
         )
         p._sp.prefix = f"http://127.0.0.1:{server.server_address[1]}/v1/"
         assert p.search_and_play("MARKER-TITLE", "MARKER-ARTIST") is False

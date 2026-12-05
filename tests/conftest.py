@@ -52,6 +52,7 @@ if REPO not in sys.path:
 _RUN_DIR = tempfile.mkdtemp(prefix="erp-tests-")
 os.environ["LOCALAPPDATA"] = _RUN_DIR
 
+_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
 _KINDS = {"subprocess", "startfile", "msgbox", "registry", "console", "resolver"}
 
 
@@ -122,6 +123,10 @@ def _no_real_side_effects(request, monkeypatch, tmp_path):
     # Tests must exercise the guards, not the headless switch that skips them.
     monkeypatch.delenv("ETERNALRP_HEADLESS", raising=False)
     monkeypatch.delenv("ETERNALRP_OWN_CONSOLE", raising=False)
+    # Loopback test servers must not be reached through the machine's proxy.
+    for name in _PROXY_VARS:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
 
     if "resolver" not in allowed:
