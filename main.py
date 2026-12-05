@@ -437,6 +437,31 @@ def _configured_client_id() -> str:
     return cid if is_valid_client_id(cid) else ""
 
 
+_registered_discord_id = ""
+
+
+def _register_discord_handler(cid: str) -> None:
+    """Point discord-<cid>:// at this app, once per id per process.
+
+    Called at startup and again by host mode once it has the final id: on a
+    clean account config.py doesn't exist at startup, so the handler used to
+    be skipped and Discord couldn't launch the app for a Join. ``cid`` must
+    already be validated, because it becomes part of a registry key path."""
+    global _registered_discord_id
+    if not cid or cid == _registered_discord_id:
+        return
+    try:
+        from utils import register_discord_launch
+
+        if register_discord_launch(cid, silent=True):
+            _registered_discord_id = cid
+            log.info("discord-%s:// protocol registered successfully", cid)
+        else:
+            log.warning("discord-%s:// registration failed", cid)
+    except Exception as e:
+        log.warning("Discord protocol registration error: %s", type(e).__name__)
+
+
 def _build_spotify_provider():
     """Construct a SpotifyProvider from config, or None if unconfigured.
 
@@ -626,6 +651,8 @@ def run_host_mode() -> int:
                 "save, and launch again."
             )
             return 1
+
+    _register_discord_handler(CLIENT_ID)
 
     from manager import ProviderManager
 
@@ -1264,18 +1291,7 @@ def main() -> int:
     except Exception as e:
         log.warning("eternalrp:// registration error: %s", e)
 
-    try:
-        # Validated: the id becomes part of a registry key path.
-        _cid = _configured_client_id()
-        if _cid:
-            from utils import register_discord_launch
-
-            if register_discord_launch(_cid, silent=True):
-                log.info("discord-%s:// protocol registered successfully", _cid)
-            else:
-                log.warning("discord-%s:// registration failed", _cid)
-    except Exception as e:
-        log.warning("Discord protocol registration error: %s", e)
+    _register_discord_handler(_configured_client_id())
 
     if "--register-uri" in args:
         from utils import register_uri_scheme as _reg
