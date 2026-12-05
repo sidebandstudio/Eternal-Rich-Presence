@@ -11,6 +11,7 @@ manager and event-listener modules: first-run registration, tray startup
 failure, teardown and restart ordering, and repeated poll errors. Pure logic;
 nothing here needs Windows, a display, Discord or Spotify."""
 
+import logging
 import os
 import signal
 import sys
@@ -161,7 +162,7 @@ def _fake_modules(host):
 
     class DiscordEventListener:
         def __init__(self, client_id, on_join, auto_accept=True):
-            pass
+            host.on_join = on_join
 
         def start(self):
             host.record("listener started")
@@ -300,3 +301,99 @@ def test_quitting_while_waiting_for_the_icon_is_not_a_failure(monkeypatch):
 
 def test_native_icon_check_never_fails_off_windows():
     assert main._native_tray_icon_present(object()) is True
+
+
+MARKER = "ZQXJ-PRIVATE-9931"
+# %0A decodes to a newline in the title: logged raw, it would forge a line.
+SECRET = f"eternalrp://sync?track=Song%0AForged&artist=Queen&pos=42&token={MARKER}"
+
+
+@pytest.fixture
+def log_text():
+    lines = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            lines.append(self.format(record))
+
+    handler = _Collect(level=logging.DEBUG)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logging.getLogger("erp").addHandler(handler)
+    yield lambda: "\n".join(lines)
+    logging.getLogger("erp").removeHandler(handler)
+
+
+def _assert_secret_not_logged(text):
+    assert MARKER not in text
+    assert "eternalrp://sync" not in text and "eternalrp%3A" not in text
+    assert "track=" not in text and "token=" not in text and "term=" not in text
+    assert not any(line.startswith("Forged") for line in text.splitlines())
+
+
+def test_activity_join_secret_never_logged(host, monkeypatch, log_text):
+    opened = threading.Event()
+    monkeypatch.setattr(main.webbrowser, "open", lambda url: opened.set() or True)
+
+    def join_then_exit(icon):
+        host.on_join(SECRET)
+        assert opened.wait(5), "the join never reached the browser fallback"
+        icon.stop()
+
+    host.on_ready = join_then_exit
+    _write_valid_config(host)
+    assert _run_main(monkeypatch) == 0
+    text = log_text()
+    _assert_secret_not_logged(text)
+    assert "join received" in text.lower()
+
+
+def test_link_launch_never_logs_the_url(host, monkeypatch, log_text):
+    monkeypatch.setattr(main.webbrowser, "open", lambda url: True)
+    _write_valid_config(host)
+    assert _run_main(monkeypatch, SECRET) == 0
+    text = log_text()
+    _assert_secret_not_logged(text)
+    assert "Apple Music search" in text
+
+
+def test_discord_wrapped_link_never_logs_the_url(host, monkeypatch, log_text):
+    monkeypatch.setattr(main.webbrowser, "open", lambda url: True)
+    _write_valid_config(host)
+    wrapped = "discord-1475237860218241064://join/" + main.urllib.parse.quote(SECRET, safe="")
+    assert _run_main(monkeypatch, wrapped) == 0
+    _assert_secret_not_logged(log_text())
+
+
+def test_logged_titles_are_capped(host, monkeypatch, log_text):
+    monkeypatch.setattr(main.webbrowser, "open", lambda url: True)
+    _write_valid_config(host)
+    assert _run_main(monkeypatch, "eternalrp://sync?track=" + "T" * 900 + "&pos=0") == 0
+    assert "T" * 81 not in log_text()
+
+
+def test_real_process_link_launch_ignores_smuggled_flags(tmp_path):
+    """main.py as a real process with real argv: the listener runs for real
+    (Spotify unconfigured, browser stubbed via $BROWSER), the smuggled flag is
+    never honored and the link never reaches the log."""
+    import subprocess
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.exists(os.path.join(repo, "config.py")):
+        pytest.skip("a local config.py would make this depend on its contents")
+    env = {
+        **os.environ,
+        "LOCALAPPDATA": str(tmp_path),  # the log lands here
+        "BROWSER": "true",  # webbrowser runs `true <url>` instead of a browser
+    }
+    result = subprocess.run(
+        [sys.executable, os.path.join(repo, "main.py"), SECRET, "--unregister-uri"],
+        env=env,
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    text = (tmp_path / "EternalRichPresence" / "eternalrp.log").read_text(encoding="utf-8")
+    assert "Ignoring 1 extra argument(s) after a link" in text
+    assert "Opened an Apple Music search" in text
+    assert "handlers were removed" not in text
+    _assert_secret_not_logged(text)

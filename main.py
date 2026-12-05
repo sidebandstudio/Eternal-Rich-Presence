@@ -241,6 +241,17 @@ def _log_safe(text: object) -> str:
     )
 
 
+_LOG_TITLE_MAX = 80
+
+
+def _log_title(text: str) -> str:
+    """Track text for the log: one escaped line of at most 80 characters.
+    The title (and artist) is the only part of a join link that is ever
+    logged; never the link, its other query values or a join secret."""
+    text = _log_safe(text)
+    return text if len(text) <= _LOG_TITLE_MAX else text[: _LOG_TITLE_MAX - 1] + "…"
+
+
 def _msgbox(
     text: str, title: str = APP_NAME, info: bool = False, log_text: str | None = None
 ) -> None:
@@ -386,13 +397,14 @@ def _open_apple_music_search(track_name: str, artist_name: str) -> bool:
     search_url = "https://music.apple.com/search?term=" + urllib.parse.quote(search_query, safe="")
     try:
         opened = webbrowser.open(search_url)
+        # Fixed messages: the URL carries the track from a join link.
         if opened:
-            log.info("Opened Apple Music search fallback: %s", search_url)
+            log.info("Opened an Apple Music search")
         else:
-            log.warning("Browser declined Apple Music fallback URL: %s", search_url)
+            log.warning("The browser declined the Apple Music search")
         return bool(opened)
     except Exception as e:
-        log.warning("Could not open browser for Apple Music search: %s — use: %s", e, search_url)
+        log.warning("Could not open the browser for an Apple Music search (%s)", type(e).__name__)
         return False
 
 
@@ -585,6 +597,7 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
 
     parsed, error = parse_join_secret(uri)
     if error:
+        log.info("Listen Along link ignored: %s", _log_safe(error)[:40])  # a reason code
         _msgbox(
             "This Listen Along link is invalid or incomplete.\n\n"
             "Ask your friend to copy a fresh link and try again.",
@@ -598,9 +611,8 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
     position_sec = parsed["position_sec"]
 
     display = f"{track_name} by {artist_name}" if artist_name else track_name
-    # %r: the title comes from a link anyone can craft, and a raw newline
-    # in it would forge extra log lines.
-    log.info("[SYNC] Attempting to join %r at %ds", display, position_sec)
+    # The title comes from a link anyone can craft: escaped and capped.
+    log.info("[SYNC] Attempting to join '%s' at %ds", _log_title(display), position_sec)
 
     position_ms = position_sec * 1000
 
@@ -608,7 +620,9 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
         sp = spotify_provider if spotify_provider is not None else _build_spotify_provider()
         if sp is not None:
             if sp.search_and_play(track_name, artist_name, position_ms=position_ms):
-                log.info("Playback started on Spotify: %r at %ds", display, position_sec)
+                log.info(
+                    "Playback started on Spotify: '%s' at %ds", _log_title(display), position_sec
+                )
                 return 0
             err = sp.last_error or ""
             # Transient Spotify states (no active device / server error) tell the
@@ -655,7 +669,8 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
                 log.debug("Spotify join failed (reason: %s)", err)
             log.debug("Spotify search_and_play returned False, falling back to Apple Music")
     except Exception as e:
-        log.warning("Spotify sync unavailable (falling back to Apple Music): %s", e, exc_info=True)
+        # Type only: Spotify errors can quote the search URL, i.e. the track.
+        log.warning("Spotify sync unavailable (%s); falling back to Apple Music", type(e).__name__)
 
     if _open_apple_music_search(track_name, artist_name):
         return 0
@@ -794,7 +809,8 @@ def run_host_mode() -> int:
         from discord_events import DiscordEventListener
 
         def _on_join_event(secret: str):
-            log.debug("Dispatching ACTIVITY_JOIN to listener mode: %r", secret)
+            # Never the secret itself, at any level.
+            log.info("Join received from Discord; starting Listen Along")
             threading.Thread(
                 target=run_listener_mode,
                 args=(secret,),
@@ -1159,16 +1175,22 @@ def run_host_mode() -> int:
                 )
                 return
             if _copy_to_clipboard(link):
-                log.info("Listen Along link copied: %s", link)
+                log.info("Listen Along link copied")
             else:
-                _msgbox(f"Listen Along link:\n{link}", info=True)
+                _msgbox(f"Listen Along link:\n{link}", info=True, log_text="Showed the link")
 
-        def on_log_join_secret(_icon, _item):
+        def on_show_join_secret(_icon, _item):
+            # On screen only: a join secret never goes into the log.
             link = _build_listen_link()
             if link is None:
-                log.info("[DEBUG] No track playing — no join_secret to show")
+                _msgbox("No track is playing, so there is no join secret.", info=True)
                 return
-            log.info("[DEBUG] Current join_secret: %s", link)
+            _msgbox(
+                f"Current join secret:\n{link}",
+                "Join Secret",
+                info=True,
+                log_text="Showed the current join secret",
+            )
 
         dev_menu = pystray.Menu(
             pystray.MenuItem(_discord_status_label, lambda: None, enabled=False),
@@ -1184,7 +1206,7 @@ def run_host_mode() -> int:
             pystray.MenuItem("Open App Folder", on_open_app_folder),
             pystray.MenuItem("Print Paths To Console", on_print_paths),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Log Join Secret", on_log_join_secret),
+            pystray.MenuItem("Show Join Secret", on_show_join_secret),
             pystray.MenuItem("Open Log File", on_open_log),
             pystray.MenuItem("Copy Log Path", on_copy_log_path),
             pystray.Menu.SEPARATOR,
@@ -1512,7 +1534,7 @@ def _extract_discord_join(arg: str) -> str:
             return secret if secret.startswith("eternalrp://") else f"eternalrp://sync?{secret}"
         return ""
     except Exception as e:
-        log.debug("_extract_discord_join failed for %r: %s", arg[:80] if arg else "", e)
+        log.debug("Discord join link could not be parsed (%s)", type(e).__name__)
         return ""
 
 
