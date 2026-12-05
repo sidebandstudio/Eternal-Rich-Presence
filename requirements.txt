@@ -7,18 +7,18 @@
 # pywin32 powers the legacy iTunes COM now-playing path; modern Apple Music
 # (Windows SMTC) and Spotify work without it, but it ships in every Windows
 # install so the COM path works out of the box.
-pywin32>=311; sys_platform == "win32"
+pywin32>=312; sys_platform == "win32"
 # 4.6.2: ActivityType/StatusDisplayType enums and details_url/state_url.
 pypresence>=4.6.2
 # 2.25.2: token cache written 0600 and the OAuth callback page HTML-escaped
 # (GHSA-pwhh-q4h6-w599, GHSA-r77h-rpp9-w2xm).
-spotipy>=2.25.2
+spotipy>=2.26.0
 pystray>=0.19.5
-Pillow>=11.3.0
+Pillow>=13.0.0
 # PyWinRT 3.x and 4.x packages cannot be mixed; install/upgrade them together.
 # Foundation.Collections projects the session list get_sessions() returns;
 # 4.x Media.Control depends on it, 3.x only pulls it in with the [all] extra.
-winrt-Windows.Foundation>=3.2.1; sys_platform == "win32"
-winrt-Windows.Foundation.Collections>=3.2.1; sys_platform == "win32"
-winrt-Windows.Media.Control>=3.2.1; sys_platform == "win32"
-winrt-Windows.Storage.Streams>=3.2.1; sys_platform == "win32"
+winrt-Windows.Foundation>=4!10.0.28000.2957; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=4!10.0.28000.2957; sys_platform == "win32"
+winrt-Windows.Media.Control>=4!10.0.28000.2957; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=4!10.0.28000.2957; sys_platform == "win32"
