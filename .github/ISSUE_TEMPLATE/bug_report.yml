@@ -1,0 +1,69 @@
+name: Bug report
+description: Something in EternalRichPresence doesn't work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Check [Troubleshooting](https://github.com/sidebandstudio/Eternal-Rich-Presence#troubleshooting) first; some problems have a one-click fix in the tray menu.
+        Found a security problem? Don't open an issue. See [SECURITY.md](https://github.com/sidebandstudio/Eternal-Rich-Presence/blob/main/SECURITY.md).
+  - type: input
+    id: app-version
+    attributes:
+      label: EternalRichPresence version
+      description: Tray icon > About EternalRichPresence shows it.
+      placeholder: "2.0"
+    validations:
+      required: true
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows version
+      description: Press Win+R, run `winver`, and copy the version line.
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+  - type: dropdown
+    id: player
+    attributes:
+      label: Music player
+      options:
+        - Apple Music app
+        - iTunes
+        - Spotify
+        - Other / not player related
+    validations:
+      required: true
+  - type: input
+    id: player-version
+    attributes:
+      label: Player version
+      description: Usually under Help > About, or Settings > About in the player.
+    validations:
+      required: false
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start EternalRichPresence
+        2. Play a song in ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log excerpt
+      description: |
+        Tray icon > Dev > Open Log File, or open `%LOCALAPPDATA%\EternalRichPresence\eternalrp.log`. Paste the lines from around the time of the problem.
+        **Remove anything private before posting.** The log holds the songs you played, the Discord usernames of people who joined you, and folder paths that include your Windows user name.
+      render: text
+    validations:
+      required: false

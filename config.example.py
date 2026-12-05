@@ -28,7 +28,9 @@ SPOTIFY_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 # clicks Join on your Rich Presence. Set to False to ignore them.
 AUTO_ACCEPT_JOIN_REQUESTS = True
 
-# Privacy: upload the current album art to a public image host (litterbox/0x0,
-# then catbox) so Discord can display it. Set to False to show the static app
-# icon instead and never upload artwork.
+# Privacy: show the current album art on your presence. When Spotify or Apple's
+# catalogue has a public artwork URL for the track, that URL is sent to Discord.
+# Only when none exists is the image uploaded to litterbox, which deletes it
+# after 24 hours. Set to False for no lookup and no upload; the app icon is
+# shown instead.
 COVER_ART_UPLOAD = True
