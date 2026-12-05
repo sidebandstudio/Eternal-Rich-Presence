@@ -494,6 +494,13 @@ def register_uri_scheme(exe_path: str | None = None, silent: bool = False) -> bo
     return _register_protocol("eternalrp", exe_path, silent)
 
 
+def _valid_client_id(client_id) -> bool:
+    """A Discord application id is a numeric snowflake. Anything else (the
+    placeholder, a typo, a stray backslash) must never become part of a
+    registry key path under HKCU\\Software\\Classes."""
+    return re.fullmatch(r"[0-9]{15,25}", str(client_id or "").strip()) is not None
+
+
 def register_discord_launch(
     client_id: str, exe_path: str | None = None, silent: bool = False
 ) -> bool:
@@ -503,7 +510,12 @@ def register_discord_launch(
     Rich Presence.  Discord opens ``discord-{client_id}://join/{secret}`` and
     the OS launches the registered command with the URL as an argument.
     """
-    return _register_protocol(f"discord-{client_id}", exe_path, silent)
+    if not _valid_client_id(client_id):
+        log.warning("Not registering discord-<id>://: %r is not a Discord client id", client_id)
+        if not silent:
+            print(f"Not a Discord client id: {client_id!r}", file=sys.stderr)
+        return False
+    return _register_protocol(f"discord-{str(client_id).strip()}", exe_path, silent)
 
 
 def _delete_key_tree(root, subkey: str) -> None:
@@ -538,8 +550,8 @@ def unregister_protocols(client_id: str = "") -> bool:
 
     ok = True
     protocols = ["eternalrp"]
-    if client_id:
-        protocols.append(f"discord-{client_id}")
+    if _valid_client_id(client_id):
+        protocols.append(f"discord-{str(client_id).strip()}")
     for protocol in protocols:
         try:
             _delete_key_tree(winreg.HKEY_CURRENT_USER, rf"SOFTWARE\Classes\{protocol}")

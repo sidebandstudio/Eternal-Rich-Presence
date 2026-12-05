@@ -87,3 +87,28 @@ def test_encode_within_budget_boundaries():
     assert _encode_within("é", 2) == ""
     assert _encode_within("aé", 7) == "a%C3%A9"
     assert _encode_within("aé", 6) == "a"
+
+
+def test_discord_client_id_validation():
+    from utils import _valid_client_id
+
+    assert _valid_client_id("1475237860218241064")
+    assert _valid_client_id(" 1475237860218241064 ")
+    assert _valid_client_id(1475237860218241064)
+    assert not _valid_client_id("YOUR_DISCORD_CLIENT_ID")
+    assert not _valid_client_id("")
+    assert not _valid_client_id(None)
+    assert not _valid_client_id("123")
+    assert not _valid_client_id("1475237860218241064\\shell\\open")
+    assert not _valid_client_id("١٤٧٥٢٣٧٨٦٠٢١٨٢٤١٠٦٤")  # non-ASCII digits
+
+
+def test_garbage_client_id_never_reaches_the_registry(monkeypatch):
+    import utils
+
+    calls = []
+    monkeypatch.setattr(utils, "_register_protocol", lambda *a: calls.append(a) or True)
+    assert utils.register_discord_launch("..\\..\\Run", silent=True) is False
+    assert calls == []
+    assert utils.register_discord_launch("1475237860218241064", silent=True) is True
+    assert calls[0][0] == "discord-1475237860218241064"
