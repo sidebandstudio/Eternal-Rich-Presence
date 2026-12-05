@@ -92,11 +92,21 @@ def _public_links(track_url, artist_url) -> dict:
 
 
 def _discard_rpc(rpc, *loops) -> None:
-    """Tear down a client whose handshake failed: close its transport while
-    its loop can still process that, then close the loops."""
+    """Tear down a client that will not be used: close its transport (while
+    its loop can still process that) and its loops.
+
+    pypresence's own close() closes the loop first and, off Windows, leaves
+    the socket open, so its transport is closed directly; a client without
+    one (a test fake) gets close().
+    """
     writer = getattr(rpc, "sock_writer", None)
     loop = getattr(rpc, "loop", None)
-    if writer is not None:
+    if writer is None:
+        try:
+            rpc.close()
+        except Exception as e:
+            log.debug("Closing discarded RPC client: %s", type(e).__name__)
+    else:
         try:
             writer.close()
             if loop is not None and not loop.is_closed():
@@ -167,6 +177,10 @@ class DiscordPresence:
         self._media_pending: set = set()
         self._rpc = None
         self._lock = threading.RLock()
+        # Bumped by disconnect(): a connect that started earlier and finishes
+        # later must close what it opened instead of publishing it.
+        self._connect_epoch = 0
+        self._connecting: threading.Thread | None = None
         self._cleared = True
         # Unique per process: a shared literal party id would make every
         # installation of the app look like the same Discord party.
@@ -213,32 +227,70 @@ class DiscordPresence:
         return Presence(self._client_id)
 
     def connect(self):
+        """Connect to Discord within ``_HANDSHAKE_TIMEOUT``, all of it: pipe
+        discovery (synchronous inside pypresence) as well as the handshake.
+
+        The attempt runs on a helper thread, outside the lock, so Pause and
+        Clear from the tray never wait on it. The client is published only
+        if the attempt finishes in time and no disconnect() happened
+        meanwhile; otherwise whatever it opened is closed when it ends.
+        """
         with self._lock:
             if self._rpc is not None:
                 return
-        # The handshake runs outside the lock, so Pause/Clear from the tray
-        # never wait on it, and the handle is published only after it
-        # succeeds: a failed connect never leaves a half-initialized client.
-        rpc = self._make_rpc()
-        init_loop = getattr(rpc, "loop", None)
+            if self._connecting is not None and self._connecting.is_alive():
+                raise DiscordConnectionError("An earlier connect attempt is still pending")
+            epoch = self._connect_epoch
+            attempt = {"error": None, "abandoned": False, "published": False}
+            worker = threading.Thread(
+                target=self._connect_attempt,
+                args=(attempt, epoch),
+                daemon=True,
+                name="discord-connect",
+            )
+            self._connecting = worker
+            worker.start()
+        worker.join(self._HANDSHAKE_TIMEOUT)
+        with self._lock:
+            # Decided under the lock the attempt publishes under: either it
+            # has published (success) or it never will.
+            if not attempt["published"] and worker.is_alive():
+                attempt["abandoned"] = True
+                raise TimeoutError("Discord did not complete the handshake in time")
+        if attempt["published"]:
+            return
+        if attempt["error"] is not None:
+            raise attempt["error"]
+        raise DiscordConnectionError("Disconnected while connecting")
+
+    def _connect_attempt(self, attempt: dict, epoch: int) -> None:
         try:
-            self._handshake(rpc)
-        except Exception:
-            _discard_rpc(rpc, init_loop)
-            raise
-        if getattr(rpc, "loop", None) is not init_loop:
-            _close_loops(init_loop)
+            rpc = self._make_rpc()
+            init_loop = getattr(rpc, "loop", None)
+            try:
+                self._handshake(rpc)
+            except BaseException:
+                _discard_rpc(rpc, init_loop)
+                raise
+            if getattr(rpc, "loop", None) is not init_loop:
+                _close_loops(init_loop)
+        except Exception as e:
+            attempt["error"] = e
+            return
         with self._lock:
-            if self._rpc is not None:
-                # Another thread connected meanwhile; keep that one.
-                _discard_rpc(rpc)
-                return
-            self._rpc = rpc
-            self._cleared = True
-            # Discord dropped the activity along with the old connection, so
-            # the debounce caches no longer reflect its state: force a resend.
-            self._reset_send_state()
-            log.debug("RPC handshake complete")
+            publish = (
+                not attempt["abandoned"] and epoch == self._connect_epoch and self._rpc is None
+            )
+            if publish:
+                self._rpc = rpc
+                self._cleared = True
+                # Discord dropped the activity along with the old connection,
+                # so the debounce caches no longer reflect its state.
+                self._reset_send_state()
+                attempt["published"] = True
+                log.debug("RPC handshake complete")
+        if not publish:
+            _discard_rpc(rpc)
 
     def _handshake(self, rpc) -> None:
         """pypresence's Presence.connect(), with the whole handshake (open,
@@ -258,6 +310,7 @@ class DiscordPresence:
 
     def disconnect(self):
         with self._lock:
+            self._connect_epoch += 1  # a pending connect must not publish
             rpc, self._rpc = self._rpc, None
             if rpc is None:
                 return

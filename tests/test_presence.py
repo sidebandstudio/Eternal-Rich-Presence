@@ -847,6 +847,9 @@ def test_handshake_without_ready_gives_up_and_never_holds_the_lock(silent_discor
     assert not dp.is_connected
 
 
+READY_DELAY = [0.0]
+
+
 @pytest.fixture
 def answering_discord(monkeypatch):
     """A Discord IPC socket that completes the handshake and acks commands."""
@@ -874,11 +877,13 @@ def answering_discord(monkeypatch):
         try:
             if recv_frame(conn) is None:
                 return
+            presence_mod.time.sleep(READY_DELAY[0])
             send_frame(conn, {"cmd": "DISPATCH", "evt": "READY", "data": {"v": 1}})
             while (frame := recv_frame(conn)) is not None:
                 frames.append(frame)
                 if frame[0] == 1:
                     send_frame(conn, {"cmd": frame[1].get("cmd"), "evt": None, "data": {}})
+            frames.append(("eof", None))  # the client closed the connection
         except OSError:
             pass
 
@@ -905,3 +910,132 @@ def test_real_pypresence_connects_and_sends_a_listening_activity(answering_disco
     assert "buttons" not in activity
     dp.disconnect()
     assert not dp.is_connected
+
+
+# --- pending connects vs. disconnect, bounded discovery (review finding B) ---
+
+
+class SlowConnectRPC(FakeRPC):
+    """connect() blocks until released, like a pipe whose READY is late."""
+
+    release = None
+
+    def connect(self):
+        SlowConnectRPC.release.wait(5)
+
+    def close(self):
+        self.closed = True
+
+
+def test_connect_finishing_after_disconnect_publishes_nothing():
+    import threading
+
+    SlowConnectRPC.release = threading.Event()
+    made = []
+
+    def factory(cid):
+        rpc = SlowConnectRPC(cid)
+        made.append(rpc)
+        return rpc
+
+    dp = DiscordPresence("123", cover_upload=False, rpc_factory=factory)
+    outcome = []
+
+    def connect():
+        try:
+            dp.connect()
+            outcome.append("returned")
+        except Exception as e:
+            outcome.append(type(e).__name__)
+
+    t = threading.Thread(target=connect, daemon=True)
+    t.start()
+    presence_mod.time.sleep(0.2)
+    dp.disconnect()  # the user quits/reconnects while READY is pending
+    SlowConnectRPC.release.set()
+    t.join(5)
+    assert outcome == ["DiscordConnectionError"]
+    assert not dp.is_connected
+    assert getattr(made[0], "closed", False)
+
+
+def test_synchronous_discovery_cannot_overrun_the_deadline(monkeypatch):
+    class BlockingDiscoveryRPC(FakeRPC):
+        loop = None
+
+        def update_event_loop(self, loop):
+            self.loop = loop
+
+        async def handshake(self):
+            presence_mod.time.sleep(1.0)  # sync pipe discovery inside the coroutine
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(DiscordPresence, "_HANDSHAKE_TIMEOUT", 0.3)
+    made = []
+    dp = DiscordPresence(
+        "123",
+        cover_upload=False,
+        rpc_factory=lambda cid: made.append(BlockingDiscoveryRPC(cid)) or made[-1],
+    )
+    started = presence_mod.time.monotonic()
+    with pytest.raises((TimeoutError, DiscordConnectionError)):
+        dp.connect()
+    assert presence_mod.time.monotonic() - started < 0.8
+    # Only one attempt at a time: no pile-up of stuck discovery threads.
+    with pytest.raises(DiscordConnectionError, match="still pending"):
+        dp.connect()
+    dp._connecting.join(3)  # the late attempt finishes...
+    assert not dp.is_connected  # ...and publishes nothing
+    assert made[0].closed
+    assert len(made) == 1
+
+
+def test_attempt_that_published_at_the_deadline_counts_as_connected(monkeypatch):
+    # The attempt publishes, then is still finishing when the deadline
+    # passes: connect() must report success, not a timeout while connected.
+    monkeypatch.setattr(DiscordPresence, "_HANDSHAKE_TIMEOUT", 0.2)
+    real_debug = presence_mod.log.debug
+
+    def slow_after_publishing(msg, *args):
+        if msg == "RPC handshake complete":
+            presence_mod.time.sleep(0.5)
+        real_debug(msg, *args)
+
+    monkeypatch.setattr(presence_mod.log, "debug", slow_after_publishing)
+    dp = DiscordPresence("123", cover_upload=False, rpc_factory=RPCFactory())
+    dp.connect()
+    assert dp.is_connected
+
+
+def test_real_pypresence_late_ready_after_disconnect_is_not_published(answering_discord):
+    import threading
+
+    READY_DELAY[0] = 0.5
+    try:
+        dp = DiscordPresence("123", cover_upload=False)
+        errors = []
+        t = threading.Thread(target=lambda: errors.append(_attempt(dp.connect)), daemon=True)
+        t.start()
+        presence_mod.time.sleep(0.2)
+        dp.disconnect()  # while READY is still on its way
+        t.join(5)
+        assert errors == ["DiscordConnectionError"]
+        assert not dp.is_connected
+        # The late connection was closed, never used: no activity was sent.
+        for _ in range(100):
+            if answering_discord:
+                break
+            presence_mod.time.sleep(0.02)
+        assert [op for op, _ in answering_discord] == ["eof"]
+    finally:
+        READY_DELAY[0] = 0.0
+
+
+def _attempt(fn):
+    try:
+        fn()
+    except Exception as e:
+        return type(e).__name__
+    return None
