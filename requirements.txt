@@ -16,6 +16,9 @@ spotipy>=2.25.2
 pystray>=0.19.5
 Pillow>=11.3.0
 # PyWinRT 3.x and 4.x packages cannot be mixed; install/upgrade them together.
+# Foundation.Collections projects the session list get_sessions() returns;
+# 4.x Media.Control depends on it, 3.x only pulls it in with the [all] extra.
 winrt-Windows.Foundation>=3.2.1; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=3.2.1; sys_platform == "win32"
 winrt-Windows.Media.Control>=3.2.1; sys_platform == "win32"
 winrt-Windows.Storage.Streams>=3.2.1; sys_platform == "win32"
