@@ -82,38 +82,49 @@ def _ui_texts():
     return texts
 
 
-# Bold text in the README that names something outside this app: Spotify's
-# dashboard, Windows' SmartScreen and Discord's own settings.
-_OTHER_APPS = {
-    "Client ID",
-    "Client Secret",
-    "Create app",
-    "Redirect URIs",
-    "Web API",
-    "More info",
-    "Run anyway",
-    "User Settings > Activity Privacy",
-}
+def _check_path(path, tree, where):
+    parent, _, child = path.partition(" > ")
+    assert child in tree[parent], f"{where}: {parent} has no item {child!r}"
 
 
-def _check_label(text, tree, ui, where):
-    if " > " in text:
-        parent, _, child = text.partition(" > ")
-        assert parent in tree and child in tree[parent], f"{where}: no {parent} > {child}"
-    else:
-        assert text in tree[""] or text in ui, f"{where}: no item or button {text!r}"
+def test_menu_paths_name_real_items_under_their_parent():
+    """Explicit menu paths: **Settings > X** or **Dev > X** in the README,
+    "tray > Dev > X" in the changelog."""
+    tree = _tray_menu()
+    paths = re.findall(r"\*\*((?:Settings|Dev) > [^*]+)\*\*", _read("README.md"))
+    assert len(paths) >= 5
+    for path in paths:
+        _check_path(path, tree, "README")
+    item = r"[A-Z][\w-]*(?: [A-Z][\w-]*)*"
+    for path in re.findall(rf"tray > ((?:Settings|Dev) > {item})", _read("CHANGELOG.md")):
+        _check_path(path, tree, "CHANGELOG")
 
 
-def test_every_ui_label_in_the_readme_is_exact():
+def _marked(readme, marker):
+    """Bold labels the text explicitly calls a menu item or a button: "the
+    **X** menu item", "**X** in the tray menu" (also "**X** or **Y** in the
+    tray menu"), "the **X** button"."""
+    bold = r"\*\*([^*]+)\*\*"
+    if marker == "in the tray menu":
+        runs = re.findall(rf"((?:{bold}(?:, | or | and ))*{bold}) in the tray menu", readme)
+        return [label for run in runs for label in re.findall(bold, run[0])]
+    return re.findall(rf"the {bold} {marker}", readme)
+
+
+def test_labels_marked_as_menu_items_or_buttons_are_exact():
     tree, ui = _tray_menu(), _ui_texts()
     readme = _read("README.md")
-    for text in re.findall(r"\*\*([^*]+)\*\*", readme):
-        if text in _OTHER_APPS or text.endswith((".", "?", ".)")) or '"' in text:
-            continue  # a paragraph heading, or another program's label
-        _check_label(text, tree, ui, "README")
-    changelog = _read("CHANGELOG.md")
-    for path in re.findall(r"tray > ((?:Settings|Dev) > [A-Z][\w-]*(?: [A-Z][\w-]*)*)", changelog):
-        _check_label(path, tree, ui, "CHANGELOG")
+    items = _marked(readme, "menu item") + _marked(readme, "in the tray menu")
+    buttons = _marked(readme, "button")
+    assert {"Pause", "Exit", "Reconnect to Discord", "Repair Listen Along"} <= set(items)
+    assert "Save & Launch" in buttons
+    for label in items:
+        if " > " in label:
+            _check_path(label, tree, "README")
+        else:
+            assert label in tree[""], f"README: no top-level tray item {label!r}"
+    for label in buttons:
+        assert label in ui, f"README: the setup window has no button {label!r}"
 
 
 def test_the_tray_table_matches_the_menu():
@@ -166,29 +177,91 @@ def test_help_says_what_headless_does_not_cover():
     assert "Spotify sign-in and the tray's Help item can still open a browser" in usage
 
 
-def test_readme_log_retention_matches_the_logger():
+_COUNTS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
+
+
+def _count(word):
+    return int(word) if word.isdigit() else _COUNTS[word.lower()]
+
+
+def _documented_retention():
+    """{documented place: old copies kept} from the README's Size line, a
+    place being a folder or file such as `%TEMP%\\eternalrp.log`, or "the
+    exe" for the folder of the exe."""
+    readme = _read("README.md")
+    size = re.search(r"^- Size: (.*)$", readme, re.M)[1]
+    kept = re.findall(r"(\w+) (?:in|as|next to) (`[^`]+`|the exe)", size)
+    where = re.search(r"^- Where: (.*)$", readme, re.M)[1]
+    for _, place in kept:  # every place it names is a documented destination
+        assert place.strip("`") in where or place == "the exe", place
+    return {place.strip("`"): _count(n) for n, place in kept}, size
+
+
+def _logger_destinations(tmp_path, monkeypatch):
+    """Run logger.py's real set-up for each way the log can be placed and
+    return {(where the log file is): backupCount}, plus maxBytes."""
+    import logging
+
     import logger
 
-    size = re.search(r"^- Size: (.*)$", _read("README.md"), re.M)[1]
-    mb = re.search(r"rotates at (\d+) MB", size)[1]
-    assert int(mb) * 1024 * 1024 == logger._LOG_MAX_BYTES
-    kept = re.findall(r"keeps (\d+) old cop", size) + re.findall(r"it keeps (\d+)\.$", size)
-    assert [int(n) for n in kept] == [logger._LOG_BACKUPS, logger._FALLBACK_LOG_BACKUPS]
-    # ...and those constants are what the handlers are built with.
-    calls = [
-        n
-        for n in ast.walk(ast.parse(_read("logger.py")))
-        if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "RotatingFileHandler"
-    ]
-    used = sorted(
-        (kw.arg, kw.value.id)
-        for call in calls
-        for kw in call.keywords
-        if kw.arg in ("maxBytes", "backupCount")
-    )
-    assert used == [
-        ("backupCount", "_FALLBACK_LOG_BACKUPS"),
-        ("backupCount", "_LOG_BACKUPS"),
-        ("maxBytes", "_LOG_MAX_BYTES"),
-        ("maxBytes", "_LOG_MAX_BYTES"),
-    ]
+    local, exe, temp = tmp_path / "local", tmp_path / "exe", tmp_path / "temp"
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setattr(logger, "app_root", lambda: str(exe))
+    monkeypatch.setattr(logger.tempfile, "gettempdir", lambda: str(temp))
+    real_writable, real_handler = logger._is_writable_dir, logger.RotatingFileHandler
+    results, sizes = {}, set()
+
+    for writable, primary_fails in (
+        ({local}, False),  # %LOCALAPPDATA% usable
+        ({exe}, False),  # only the exe folder
+        ({temp}, False),  # only the temp folder
+        ({local}, True),  # chosen folder, but the log file can't be opened there
+    ):
+        monkeypatch.setattr(
+            logger,
+            "_is_writable_dir",
+            lambda p, w=writable: any(p.startswith(str(d)) for d in w) and real_writable(p),
+        )
+        monkeypatch.setattr(logger, "LOG_PATH", os.path.join(logger._log_dir(), "eternalrp.log"))
+
+        def handler(path, *args, _fail=primary_fails, _primary=logger.LOG_PATH, **kwargs):
+            if _fail and path == _primary:
+                raise OSError("can't open the log there")
+            return real_handler(path, *args, **kwargs)
+
+        monkeypatch.setattr(logger, "RotatingFileHandler", handler)
+        loggers = {}
+        monkeypatch.setattr(
+            logger.logging,
+            "getLogger",
+            lambda name=None, made=loggers: made.setdefault(name, logging.Logger(name or "root")),
+        )
+        base = logger._configure_base_logger()
+        for h in base.handlers:
+            if isinstance(h, real_handler):
+                results[h.baseFilename] = h.backupCount
+                sizes.add(h.maxBytes)
+                h.close()
+    substitutions = {"%LOCALAPPDATA%": str(local), "%TEMP%": str(temp)}
+    return results, sizes, substitutions, str(exe)
+
+
+def test_readme_log_retention_matches_the_logger(tmp_path, monkeypatch):
+    documented, size = _documented_retention()
+    actual, sizes, subs, exe = _logger_destinations(tmp_path, monkeypatch)
+    assert len(actual) == 4, actual  # four places, as documented
+    resolved = {}
+    for place, count in documented.items():
+        if place == "the exe":
+            path = exe
+        else:
+            path = place
+            for var, value in subs.items():
+                path = path.replace(var, value)
+            path = path.replace("\\", os.sep)
+        if not path.endswith(".log"):
+            path = os.path.join(path, "eternalrp.log")
+        resolved[os.path.normpath(path)] = count
+    assert resolved == {os.path.normpath(p): n for p, n in actual.items()}
+    mb = re.search(r"rotates at (\w+) MB", size)[1]
+    assert sizes == {_count(mb) * 1024 * 1024}

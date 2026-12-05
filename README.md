@@ -70,7 +70,7 @@ This is everything the app sends, to whom, when, and how to turn it off. There i
 - What: song title, artist, album, playback position, the album art address and catalog links, and a join secret. The join secret is an `eternalrp://` link holding the title, artist and your position in the song.
 - To whom: the Discord app on your PC, which passes it to Discord's servers. Discord shows the card to people who can see your activity, and keeps the join secret to hand to anyone whose join you accept.
 - When: whenever something is playing. The app sends an update when the song changes, when you skip within it, when its artwork arrives, and at least every 30 seconds.
-- Turn off: **Pause** in the tray menu, or **Exit**. Discord's **User Settings > Activity Privacy** hides the card from others.
+- Turn off: **Pause** or **Exit** in the tray menu. Discord's **User Settings > Activity Privacy** hides the card from others.
 
 **Song title and artist, to Apple (artwork lookup).**
 - What: the title and artist, sent to Apple's public iTunes Search service (`itunes.apple.com`) to find the official artwork and the song's catalog page. No account or key is involved.
@@ -100,7 +100,7 @@ This is everything the app sends, to whom, when, and how to turn it off. There i
 **The log, kept on your PC.**
 - Where: `%LOCALAPPDATA%\EternalRichPresence\eternalrp.log`. Only if that folder can't be used, the log goes next to the exe instead, and if that fails, to `%TEMP%\EternalRichPresence\eternalrp.log`. If the log file can't be opened in the chosen folder, it goes to `%TEMP%\eternalrp.log` as a last resort. Next to the exe it is in whatever folder you keep the exe in, so if that folder syncs to OneDrive or another cloud service, the log syncs too.
 - What: the songs you played, the titles of songs you joined, and file paths that include your Windows user name. Join links, join secrets and anything about the people who ask to join you are deliberately left out, as are your Spotify credentials and sign-in token, and the request addresses and error text of the services the app talks to.
-- Size: the log rotates at 2 MB. In `%LOCALAPPDATA%\EternalRichPresence`, next to the exe and in `%TEMP%\EternalRichPresence` it keeps 3 old copies; as `%TEMP%\eternalrp.log`, the last resort, it keeps 1.
+- Size: the log rotates at 2 MB. Old copies kept: 3 in `%LOCALAPPDATA%\EternalRichPresence`, 3 next to the exe, 3 in `%TEMP%\EternalRichPresence`, and 1 as `%TEMP%\eternalrp.log`.
 - The app never sends it anywhere. If it ended up next to the exe in a folder that syncs to the cloud, your sync service uploads it like any other file there.
 
 <a id="quick-start-prebuilt"></a>
@@ -112,7 +112,7 @@ Spotify doesn't allow apps to share one set of credentials, so each person creat
 1. Sign in to the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and click **Create app**.
 2. Give it any name and description. Under **Redirect URIs** add exactly `http://127.0.0.1:8888/callback`. Spotify no longer accepts `localhost`; it has to be the `127.0.0.1` address. Tick **Web API** and save.
 3. Open the app's **Settings** and copy the **Client ID** and **Client Secret**.
-4. In the tray menu choose **Dev > Open Setup**, paste both values under Spotify, and click **Save & Launch**. The app restarts.
+4. In the tray menu choose **Dev > Open Setup**, paste both values under Spotify, and click the **Save & Launch** button. The app restarts.
 5. Your browser opens a Spotify sign-in page. Approve it. Spotify now shows on Discord when it's playing.
 
 Spotify's current rules for apps like this one, which run in Spotify's Development Mode:
@@ -140,7 +140,7 @@ Your activity card has a Join button. When a friend who also runs EternalRichPre
 
 It is a one-time jump, not a shared session. The position is the one in your last activity update, which can be up to 30 seconds old, so the two of you start close together but not in lockstep, and nothing keeps you in sync afterwards. If Spotify is open but idle, the app asks them to press play on any song first and try again.
 
-You can also share a link by hand. **Copy Listen Along Link** puts an `eternalrp://sync?...` link on your clipboard. Anyone with the app can paste it into Win+R to open it. If links stop opening the app, use **Repair Listen Along**.
+You can also share a link by hand. The **Copy Listen Along Link** menu item puts an `eternalrp://sync?...` link on your clipboard. Anyone with the app can paste it into Win+R to open it. If links stop opening the app, use the **Repair Listen Along** menu item.
 
 ## Troubleshooting
 
@@ -152,9 +152,9 @@ You can also share a link by hand. **Copy Listen Along Link** puts an `eternalrp
 Get-FileHash .\EternalRichPresence.exe -Algorithm SHA256
 ```
 
-**Nothing appears on Discord.** Use the Discord desktop app, and check under **User Settings > Activity Privacy** that sharing your activity is on. Then look at the tray menu's status lines, and try **Reconnect to Discord**. The app also reconnects by itself after Discord restarts.
+**Nothing appears on Discord.** Use the Discord desktop app, and check under **User Settings > Activity Privacy** that sharing your activity is on. Then look at the tray menu's status lines, and try **Reconnect to Discord** in the tray menu. The app also reconnects by itself after Discord restarts.
 
-**Join links don't open the app.** Use **Repair Listen Along**. If you moved the exe, run it once from its new place; it updates the links on every launch.
+**Join links don't open the app.** Use the **Repair Listen Along** menu item. If you moved the exe, run it once from its new place; it updates the links on every launch.
 
 **Spotify stopped showing.** The six-month sign-in has probably expired. The app opens the Spotify sign-in page when that happens. If you closed it, quit and start the app again.
 
