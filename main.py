@@ -55,6 +55,7 @@ from app_info import (
     DEFAULT_SPOTIFY_REDIRECT_URI,
     EMBEDDED_CLIENT_ID,
     PLACEHOLDER_CLIENT_ID,
+    config_load_error,
     is_valid_client_id,
 )
 from logger import get_log_path, get_logger
@@ -161,11 +162,41 @@ def _next_poll_interval(state: str, idle_polls: int) -> int:
 
 
 def _reload_config() -> None:
-    """Force the next ``import config`` to see the file's current contents."""
+    """Force the next ``import config`` to see the file's current contents.
+
+    A file broken since the last load drops the module instead of raising,
+    and only the error type is logged: the message can quote config.py (a
+    NameError names a secret whose quotes were removed)."""
     if "config" in sys.modules:
         import importlib
 
-        importlib.reload(sys.modules["config"])
+        try:
+            importlib.reload(sys.modules["config"])
+        except Exception as e:
+            log.warning("config.py is unreadable (%s)", type(e).__name__)
+            sys.modules.pop("config", None)
+
+
+_UNREADABLE_CONFIG_MSG = (
+    "config.py couldn't be read, so the setting wasn't changed.\n\n"
+    "Fix it with Dev > Open Config File, or save it again from Dev > Open Setup."
+)
+
+
+def _set_config_values(**changes) -> bool:
+    """Apply tray quick-toggles to config.py. Returns False, writing nothing,
+    when the file can't be read: utils.update_config_values would replace it
+    with defaults, dropping the Spotify keys and turning cover uploads on."""
+    path = _config_path()
+    problem = config_load_error(path)
+    if problem:
+        log.warning("Not changing config.py: it is unreadable (%s)", problem)
+        return False
+    from utils import update_config_values
+
+    update_config_values(path, **changes)
+    _reload_config()
+    return True
 
 
 def _create_default_config() -> None:
@@ -1053,14 +1084,13 @@ def run_host_mode() -> int:
         def on_toggle_cover_upload(_icon, _item):
             new_value = not _config_bool("COVER_ART_UPLOAD", True)
             try:
-                from utils import update_config_values
-
-                update_config_values(COVER_ART_UPLOAD=new_value)
-                _reload_config()
+                if not _set_config_values(COVER_ART_UPLOAD=new_value):
+                    _msgbox(_UNREADABLE_CONFIG_MSG)
+                    return
                 dp.set_cover_upload(new_value)
                 log.info("Cover art upload %s", "enabled" if new_value else "disabled")
             except Exception as e:
-                log.error("Could not update COVER_ART_UPLOAD: %s", e, exc_info=True)
+                log.error("Could not update COVER_ART_UPLOAD: %s", type(e).__name__)
                 _msgbox("The setting couldn't be saved. Check the log for details.")
 
         def _auto_accept_checked(_item):
@@ -1069,15 +1099,14 @@ def run_host_mode() -> int:
         def on_toggle_auto_accept(_icon, _item):
             new_value = not _config_bool("AUTO_ACCEPT_JOIN_REQUESTS", True)
             try:
-                from utils import update_config_values
-
-                update_config_values(AUTO_ACCEPT_JOIN_REQUESTS=new_value)
-                _reload_config()
+                if not _set_config_values(AUTO_ACCEPT_JOIN_REQUESTS=new_value):
+                    _msgbox(_UNREADABLE_CONFIG_MSG)
+                    return
                 if evt_listener is not None:
                     evt_listener.set_auto_accept(new_value)
                 log.info("Auto-accept join requests %s", "enabled" if new_value else "disabled")
             except Exception as e:
-                log.error("Could not update AUTO_ACCEPT_JOIN_REQUESTS: %s", e, exc_info=True)
+                log.error("Could not update AUTO_ACCEPT_JOIN_REQUESTS: %s", type(e).__name__)
                 _msgbox("The setting couldn't be saved. Check the log for details.")
 
         def on_help(_icon, _item):
