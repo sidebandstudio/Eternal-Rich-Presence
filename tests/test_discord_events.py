@@ -140,3 +140,63 @@ def test_stop_without_start_is_safe(monkeypatch):
     lst.stop()
     assert closed == [1]
     assert lst._handle is None
+
+
+# --- shutdown with a frame cut off mid-body (review finding 2) ----------------
+
+
+class BlockingPipe(FakePipe):
+    """Like a real pipe: ReadFile with nothing buffered blocks until data
+    arrives or the handle is closed under it."""
+
+    def __init__(self, frames=b""):
+        super().__init__(frames)
+        self.reading = False
+        self.closed = []
+        self.unblock = de.threading.Event()
+
+    def read(self, handle, buf, n, read_n, overlapped):
+        if not self.inbox:
+            self.reading = True
+            self.unblock.wait(5)
+            self.reading = False
+            return 0
+        return super().read(handle, buf, n, read_n, overlapped)
+
+    def close(self, handle):
+        self.closed.append((de.threading.current_thread().name, self.reading))
+        self.unblock.set()
+        return 1
+
+
+def test_stop_with_partial_frame_is_prompt_and_worker_owned(monkeypatch):
+    pipe = BlockingPipe(struct.pack("<II", 1, 100) + b"0123456789")  # 90 bytes missing
+    monkeypatch.setattr(de, "_PeekNamedPipe", pipe.peek)
+    monkeypatch.setattr(de, "_ReadFile", pipe.read)
+    monkeypatch.setattr(de, "_WriteFile", pipe.write)
+    monkeypatch.setattr(de, "_CloseHandle", pipe.close)
+    opened = []
+    monkeypatch.setattr(
+        de, "_open_pipe", lambda: opened.append(1) or (7 if len(opened) == 1 else None)
+    )
+    lst = de.DiscordEventListener("123", lambda s: None)
+    monkeypatch.setattr(lst, "_handshake", lambda: None)
+    monkeypatch.setattr(lst, "_subscribe", lambda: None)
+
+    lst.start()
+    de.time.sleep(0.5)  # header consumed, body incomplete
+    started = de.time.monotonic()
+    lst.stop()
+    assert de.time.monotonic() - started < 1.5
+    assert not lst._thread.is_alive()
+    # Closed exactly once, by the worker, with no read in progress on it.
+    assert pipe.closed == [("discord-events", False)]
+
+
+def test_truncated_frame_times_out_instead_of_blocking(pipe, monkeypatch):
+    monkeypatch.setattr(de, "_FRAME_BODY_TIMEOUT", 0.3)
+    pipe.inbox += struct.pack("<II", 1, 100) + b"partial"
+    started = de.time.monotonic()
+    with pytest.raises(de._PipeBroken, match="ncomplete"):
+        de._read(1, timeout_ms=200)
+    assert de.time.monotonic() - started < 1.5
