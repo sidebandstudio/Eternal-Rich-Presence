@@ -57,7 +57,7 @@ from app_info import (
     PLACEHOLDER_CLIENT_ID,
     is_valid_client_id,
 )
-from logger import get_log_path, get_logger
+from logger import get_log_path, get_logger, safe_error
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -134,7 +134,7 @@ def _acquire_single_instance() -> bool:
         _single_instance_mutex = handle  # keep the mutex alive for the process
         return True
     except Exception as e:
-        log.debug("Single-instance check unavailable: %s", e)
+        log.debug("Single-instance check unavailable: %s", safe_error(e))
         return True
 
 
@@ -152,7 +152,7 @@ def _release_single_instance() -> None:
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle(handle)
     except Exception as e:
-        log.debug("Releasing the single-instance mutex failed: %s", e)
+        log.debug("Releasing the single-instance mutex failed: %s", safe_error(e))
 
 
 def _next_poll_interval(state: str, idle_polls: int) -> int:
@@ -202,7 +202,7 @@ def _create_default_config() -> None:
         write_config_file(render_config(client_id=cid), cfg_path)
         log.info("Created default config.py at %s", cfg_path)
     except Exception as e:
-        log.error("Failed to create config.py: %s", e)
+        log.error("Failed to create config.py: %s", safe_error(e))
 
 
 def _enable_dpi_awareness() -> None:
@@ -217,7 +217,7 @@ def _enable_dpi_awareness() -> None:
         try:
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception as e:
-            log.debug("DPI awareness unavailable: %s", e)
+            log.debug("DPI awareness unavailable: %s", safe_error(e))
 
 
 def _log_safe(text: object) -> str:
@@ -277,7 +277,7 @@ def _msgbox(
         flags = (0x40 if info else 0x10) | MB_SETFOREGROUND | MB_TASKMODAL
         ctypes.windll.user32.MessageBoxW(0, text, title, flags)
     except Exception as e:
-        log.warning("MessageBox failed: %s", e)
+        log.warning("MessageBox failed: %s", safe_error(e))
 
 
 def _icon_path() -> str | None:
@@ -300,7 +300,7 @@ def _load_tray_icon(path: str | None = None) -> "Image.Image":
             with Image.open(path) as img:
                 return img.convert("RGBA")
         except Exception as e:
-            log.warning("Could not load tray icon from %s: %s", path, e)
+            log.warning("Could not load tray icon from %s: %s", path, safe_error(e))
     else:
         log.warning("Tray icon %s not found; using a generated icon", _TRAY_ICON)
     return _fallback_tray_image()
@@ -480,7 +480,7 @@ def _restart_self() -> None:
     try:
         subprocess.Popen(args, env=_restart_env(), close_fds=True)
     except OSError as e:
-        log.error("Restart failed: %s", e)
+        log.error("Restart failed: %s", safe_error(e))
         _msgbox(f"{APP_NAME} couldn't restart itself. Please launch it again.")
 
 
@@ -504,7 +504,7 @@ def _copy_to_clipboard(text: str) -> bool:
         )
         return True
     except Exception as e:
-        log.warning("Clipboard copy failed: %s", e)
+        log.warning("Clipboard copy failed: %s", safe_error(e))
         return False
 
 
@@ -701,7 +701,7 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
                     info=True,
                 )
             else:
-                log.debug("Spotify join failed (reason: %s)", err)
+                log.debug("Spotify join failed (reason: %s)", _log_safe(err)[:40])
             log.debug("Spotify search_and_play returned False, falling back to Apple Music")
     except Exception as e:
         # Type only: Spotify errors can quote the search URL, i.e. the track.
@@ -744,7 +744,7 @@ def run_host_mode() -> int:
         if is_autostart_enabled() and _registry_writes_allowed("refreshing autostart"):
             set_autostart(True)
     except Exception as e:
-        log.debug("Autostart refresh skipped: %s", e)
+        log.debug("Autostart refresh skipped: %s", safe_error(e))
 
     setup_completed = False
     cfg_path = _config_path()
@@ -781,7 +781,7 @@ def run_host_mode() -> int:
                 _msgbox("Discord Client ID is still not set. Please try again.")
                 return 1
         except Exception as e:
-            log.error("Setup GUI failed: %s", e)
+            log.error("Setup GUI failed: %s", safe_error(e))
             _create_default_config()
             _msgbox(
                 "Could not open the setup window.\n\n"
@@ -812,16 +812,16 @@ def run_host_mode() -> int:
         if spotify_provider is not None:
             provider_list.append(spotify_provider)
             log.info("Spotify provider loaded")
-    except Exception:
-        log.warning("Spotify provider not loaded", exc_info=True)
+    except Exception as e:
+        log.warning("Spotify provider not loaded: %s", safe_error(e, trace=True))
 
     try:
         from providers.apple_music import AppleMusicProvider
 
         provider_list.append(AppleMusicProvider())
         log.info("Apple Music provider loaded")
-    except Exception:
-        log.warning("Apple Music provider not loaded", exc_info=True)
+    except Exception as e:
+        log.warning("Apple Music provider not loaded: %s", safe_error(e, trace=True))
 
     if not provider_list:
         _msgbox(
@@ -867,7 +867,7 @@ def run_host_mode() -> int:
         evt_listener.start()
         log.info("Discord event listener started")
     except Exception as e:
-        log.warning("Discord event listener failed to start: %s", e)
+        log.warning("Discord event listener failed to start: %s", safe_error(e))
 
     stop_event = threading.Event()
     paused = threading.Event()
@@ -904,7 +904,7 @@ def run_host_mode() -> int:
                             dp.connect()
                             log.info("Connected to Discord RPC")
                         except Exception as e:
-                            log.debug("Discord RPC connect retry failed: %s", e)
+                            log.debug("Discord RPC connect retry failed: %s", safe_error(e))
 
                     t = mgr.get_now_playing()
                     if dp.is_connected:
@@ -920,14 +920,14 @@ def run_host_mode() -> int:
                     _refresh_tray_title(t)
                     last_error = None
                 except DiscordConnectionError as e:
-                    log.warning("Discord connection dropped, retrying: %s", e)
+                    log.warning("Discord connection dropped, retrying: %s", safe_error(e))
                 except Exception as e:
                     # One traceback per distinct error: a persistent failure
                     # used to log one every 5 s (~35 MB a day), rotating the
                     # useful history out of the log within hours.
-                    error = f"{type(e).__name__}: {e}"
+                    error = safe_error(e)
                     if error != last_error:
-                        log.warning("Poll error (will retry): %s", e, exc_info=True)
+                        log.warning("Poll error (will retry): %s", safe_error(e, trace=True))
                     else:
                         log.debug("Poll error repeated: %s", error)
                     last_error = error
@@ -945,7 +945,7 @@ def run_host_mode() -> int:
             try:
                 tray.stop()
             except Exception as e:
-                log.debug("Tray stop on SIGINT: %s", e)
+                log.debug("Tray stop on SIGINT: %s", safe_error(e))
 
     signal.signal(signal.SIGINT, _sigint_handler)
 
@@ -1011,7 +1011,7 @@ def run_host_mode() -> int:
                 # paused broadcasting for privacy keeps that choice.
                 log.info("Reconnected to Discord RPC")
             except Exception as e:
-                log.error("Reconnect failed: %s", e)
+                log.error("Reconnect failed: %s", safe_error(e))
                 _msgbox(
                     "Discord couldn't be reached right now.\n\n"
                     "Make sure Discord is open, then try again.",
@@ -1023,7 +1023,7 @@ def run_host_mode() -> int:
             try:
                 os.startfile(get_log_path())
             except Exception as e:
-                log.warning("Could not open log file: %s", e)
+                log.warning("Could not open log file: %s", safe_error(e))
                 _msgbox(f"Log file:\n{get_log_path()}")
 
         def on_open_setup(_icon, _item):
@@ -1051,7 +1051,7 @@ def run_host_mode() -> int:
                     stop_event.set()
                     _icon.stop()
             except Exception as e:
-                log.error("Could not open setup window: %s", e, exc_info=True)
+                log.error("Could not open setup window: %s", safe_error(e, trace=True))
                 _msgbox(
                     "The setup window couldn't be opened.\n\n"
                     f"Check the log file for details:\n{get_log_path()}"
@@ -1065,14 +1065,14 @@ def run_host_mode() -> int:
                     _create_default_config()
                 _open_in_editor(_config_path())
             except Exception as e:
-                log.error("Could not open config file: %s", e, exc_info=True)
+                log.error("Could not open config file: %s", safe_error(e, trace=True))
                 _msgbox(f"The config file couldn't be opened.\n\nPath:\n{_config_path()}")
 
         def on_open_app_folder(_icon, _item):
             try:
                 _open_path(_app_dir)
             except Exception as e:
-                log.error("Could not open app folder: %s", e, exc_info=True)
+                log.error("Could not open app folder: %s", safe_error(e, trace=True))
                 _msgbox(f"The app folder couldn't be opened.\n\nPath:\n{_app_dir}")
 
         def on_repair_listen_along(_icon, _item):
@@ -1090,7 +1090,7 @@ def run_host_mode() -> int:
                         "Repair Listen Along",
                     )
             except Exception as e:
-                log.error("Listen Along repair failed: %s", e, exc_info=True)
+                log.error("Listen Along repair failed: %s", safe_error(e, trace=True))
                 _msgbox(
                     "Listen Along repair failed.\n\n"
                     f"Check the log file for details:\n{get_log_path()}"
@@ -1117,7 +1117,7 @@ def run_host_mode() -> int:
                     info=ok,
                 )
             except Exception as e:
-                log.error("Unregister failed: %s", e, exc_info=True)
+                log.error("Unregister failed: %s", safe_error(e, trace=True))
 
         def _autostart_checked(_item):
             from utils import is_autostart_enabled
@@ -1312,8 +1312,8 @@ def run_host_mode() -> int:
                     getattr(icon, "_show", lambda: None),
                     stop_event,
                 )
-            except Exception:
-                log.exception("Tray icon could not be shown")
+            except Exception as e:
+                log.error("Tray icon could not be shown: %s", safe_error(e, trace=True))
                 ok = False
             if not ok:
                 tray_failed.set()
@@ -1335,8 +1335,8 @@ def run_host_mode() -> int:
         if tray_failed.is_set():
             tray_error = "The notification-area icon couldn't be shown."
     except Exception as e:
-        log.exception("System tray failed")
-        tray_error = str(e)
+        log.error("System tray failed: %s", safe_error(e, trace=True))
+        tray_error = safe_error(e)
 
     if tray_error is not None:
         # No tray means no app, with or without a console: the console
@@ -1381,23 +1381,23 @@ def _clear_presence() -> int:
         try:
             rpc.clear(pid=0)
         except Exception as e:
-            log.debug("clear(pid=0) failed (non-fatal): %s", e)
+            log.debug("clear(pid=0) failed (non-fatal): %s", safe_error(e))
         try:
             rpc.update(state="", details="", pid=os.getpid())
             time.sleep(0.3)
             rpc.clear(pid=os.getpid())
         except Exception as e:
-            log.debug("Interim clear failed (non-fatal): %s", e)
+            log.debug("Interim clear failed (non-fatal): %s", safe_error(e))
         log.info("Rich Presence cleared")
     except Exception as e:
-        log.error("Could not clear presence: %s", e, exc_info=True)
-        _msgbox(f"Could not clear (is Discord running?):\n{e}")
+        log.error("Could not clear presence: %s", safe_error(e, trace=True))
+        _msgbox(f"Could not clear (is Discord running?):\n{safe_error(e)}")
         return 1
     finally:
         try:
             rpc.close()
         except Exception as e:
-            log.debug("RPC close: %s", e)
+            log.debug("RPC close: %s", safe_error(e))
     return 0
 
 
@@ -1485,7 +1485,7 @@ def main() -> int:
             _open_in_editor(_config_path())
             return 0
         except Exception as e:
-            log.error("Could not open config file: %s", e)
+            log.error("Could not open config file: %s", safe_error(e))
             _msgbox(f"The config file couldn't be opened.\n\nPath:\n{_config_path()}")
             return 1
 
@@ -1494,7 +1494,7 @@ def main() -> int:
             _open_path(get_log_path())
             return 0
         except Exception as e:
-            log.error("Could not open log file: %s", e)
+            log.error("Could not open log file: %s", safe_error(e))
             _msgbox(f"Log file:\n{get_log_path()}")
             return 1
 
@@ -1566,7 +1566,7 @@ if __name__ == "__main__":
     try:
         _code = main()
     except Exception as _fatal:
-        log.critical("Fatal crash", exc_info=True)
-        _msgbox(f"{APP_NAME} crashed:\n\n{_fatal}")
+        log.critical("Fatal crash: %s", safe_error(_fatal, trace=True))
+        _msgbox(f"{APP_NAME} crashed:\n\n{safe_error(_fatal)}")
         _code = 1
     _exit_process(_code)

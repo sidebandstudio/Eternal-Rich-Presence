@@ -41,3 +41,52 @@ def test_log_dir_skips_unwritable_localappdata(monkeypatch, tmp_path):
     app_dir = str(tmp_path / "app")
     monkeypatch.setattr(logger, "app_root", lambda: app_dir)
     assert logger._log_dir() == app_dir
+
+
+INVITE = "eternalrp://sync?track=Song&artist=Queen&pos=42&token=ZQXJ9931"
+
+
+def _error(message):
+    try:
+        raise RuntimeError(message)
+    except RuntimeError as e:
+        return e
+
+
+def test_safe_error_is_one_line_with_type_and_no_link_or_secret():
+    text = logger.safe_error(
+        _error(f"upstream said:\n  bad gateway\r\n{INVITE}\nBearer abcdef0123456789abcdef01")
+    )
+    assert text == "RuntimeError: upstream said: bad gateway <redacted> Bearer <redacted>"
+
+
+def test_safe_error_removes_urls_queries_and_long_tokens():
+    text = logger.safe_error(
+        _error(
+            "url: /v1/search?q=track%3ASong at https://api.spotify.com/v1/me "
+            "client_secret fedcba9876543210fedcba9876543210 secret: hunter2"
+        )
+    )
+    assert "spotify.com" not in text and "q=track" not in text
+    assert "fedcba98" not in text and "hunter2" not in text
+
+
+def test_safe_error_keeps_ids_paths_and_plain_words():
+    text = logger.safe_error(OSError(2, "No such file", r"C:\Users\me\AppData\config.py"))
+    assert "AppData" in text and "config.py" in text
+    assert "1475237860218241064" in logger.safe_error(_error("unknown 1475237860218241064"))
+
+
+def test_safe_error_caps_length_and_escapes_control_characters():
+    text = logger.safe_error(_error("x\x1b[31m" + "word " * 200))
+    assert len(text) <= len("RuntimeError: ") + 200
+    assert "\x1b" not in text and "\\x1b" in text
+    assert logger.safe_error(ValueError()) == "ValueError"
+
+
+def test_safe_error_trace_has_frames_but_not_the_message():
+    text = logger.safe_error(_error(f"boom {INVITE}"), trace=True)
+    first, *rest = text.splitlines()
+    assert first == "RuntimeError: boom <redacted>"
+    assert rest[0] == "Traceback (most recent call last):"
+    assert "_error" in text and "ZQXJ9931" not in text

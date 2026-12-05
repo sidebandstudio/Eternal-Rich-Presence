@@ -29,7 +29,7 @@ from app_info import (
     config_path,
     is_valid_client_id,
 )
-from logger import get_logger
+from logger import get_logger, safe_error
 from utils import read_config_values, render_config, resource_path, write_config_file
 
 log = get_logger("erp.setup_gui")
@@ -265,7 +265,7 @@ def run_setup_gui() -> bool:
             if png_path:
                 root.iconphoto(True, tk.PhotoImage(master=root, file=png_path))
         except Exception as e:
-            log.debug("Setup window icon unavailable: %s", e)
+            log.debug("Setup window icon unavailable: %s", safe_error(e))
 
     # Fixed bottom bar (status + buttons + footer) packed first so it always
     # keeps its space; everything above lives in a scrollable canvas.

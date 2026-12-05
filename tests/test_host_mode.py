@@ -530,6 +530,26 @@ def test_repeated_poll_error_logs_one_traceback(host, monkeypatch, log_text):
     assert text.count("Poll error repeated") >= 5
 
 
+def test_poll_error_text_is_logged_on_one_line_without_links(host, monkeypatch, log_text):
+    # A dependency's exception put a multi-line diagnostic and a whole invite
+    # link in the log.
+    def fail_then_exit(icon):
+        host.poll_error = RuntimeError(f"Upstream said:\n  502 Bad Gateway\n{SECRET}")
+        deadline = main.time.monotonic() + 5
+        while host.polls < 3 and main.time.monotonic() < deadline:
+            main.time.sleep(0.005)
+        icon.stop()
+
+    host.on_ready = fail_then_exit
+    _write_valid_config(host)
+    assert main.run_host_mode() == 0
+    text = log_text()
+    _assert_secret_not_logged(text)
+    assert "Poll error (will retry): RuntimeError: Upstream said: 502 Bad Gateway <redacted>" in (
+        text.splitlines()
+    )
+
+
 # --- config snapshots: the shell reads only through the core reader ---------
 
 CFG_SECRET = "sk_live_4f9a8b7c6d5e"

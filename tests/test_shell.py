@@ -10,6 +10,7 @@
 tray text fitting and the self-restart environment. Pure logic only; nothing
 here needs Windows, a display, Discord or Spotify."""
 
+import ast
 import logging
 import os
 import sys
@@ -248,3 +249,35 @@ def test_msgbox_escapes_control_characters(erp_records, monkeypatch):
     main._msgbox("line one\nline two three\x1b[31m", info=True)
     logged = [r.getMessage() for r in erp_records if r.getMessage().startswith("MSGBOX")]
     assert logged == ["MSGBOX: line one\\nline two\\u2028three\\x1b[31m"]
+
+
+SHELL_FILES = ["main.py", "setup_gui.py", "app_info.py", "logger.py"]
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _bare_uses(node, name):
+    """Uses of ``name`` in ``node`` outside safe_error(...) and type(...)."""
+    if isinstance(node, ast.Call) and getattr(node.func, "id", None) in ("safe_error", "type"):
+        return 0
+    if isinstance(node, ast.Name) and node.id == name:
+        return 1
+    return sum(_bare_uses(child, name) for child in ast.iter_child_nodes(node))
+
+
+def test_shell_logs_exceptions_only_through_safe_error():
+    for file in SHELL_FILES:
+        with open(os.path.join(_REPO, file), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                where = f"{file}:{node.lineno}"
+                assert node.func.attr != "exception", where
+                assert not any(k.arg == "exc_info" for k in node.keywords), where
+        for handler in ast.walk(tree):
+            if not (isinstance(handler, ast.ExceptHandler) and handler.name):
+                continue
+            for call in ast.walk(handler):
+                func = getattr(call, "func", None)
+                logged = isinstance(func, ast.Attribute) and getattr(func.value, "id", "") == "log"
+                if logged or getattr(func, "id", None) == "_msgbox":
+                    assert _bare_uses(call, handler.name) == 0, f"{file}:{call.lineno}"

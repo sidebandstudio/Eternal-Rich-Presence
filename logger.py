@@ -8,8 +8,11 @@
 
 import logging
 import os
+import re
 import sys
 import tempfile
+import traceback
+import unicodedata
 from logging.handlers import RotatingFileHandler
 
 from app_info import APP_NAME, app_root
@@ -112,3 +115,48 @@ def get_log_path() -> str:
 def get_logger(name: str = "erp") -> logging.Logger:
     _configure_base_logger()
     return logging.getLogger(name)
+
+
+_ERROR_TEXT_MAX = 200
+# Secret-looking words: a long run of letters and digits mixed (API secrets,
+# tokens, join secrets). Pure digits (Discord ids) and plain words survive.
+_LONG_TOKEN = re.compile(r"[A-Za-z0-9_+-]{20,}")
+_SECRET_WORD = re.compile(
+    r"(?i)\b(token|secret|password|passwd|authorization|bearer|api[_-]?key)\b(\s*[:=]?\s*)\S+"
+)
+
+
+def _redact_word(word: str) -> str:
+    if "://" in word or any(c in word for c in "?&="):
+        return "<redacted>"  # a URL, query string or key=value pair
+    return _LONG_TOKEN.sub(
+        lambda m: (
+            "<redacted>"
+            if any(c.isdigit() for c in m[0]) and any(c.isalpha() for c in m[0])
+            else m[0]
+        ),
+        word,
+    )
+
+
+def safe_error(exc: BaseException, trace: bool = False) -> str:
+    """An exception as log text: its type and a single-line, length-capped
+    message with anything that looks like a URL or a secret removed.
+
+    Exception text comes from dependencies and the network: it can hold a
+    join link, a request URL with a token in it, or a multi-line server
+    diagnostic. ``trace`` adds the stack frames (code locations and source
+    lines only, never the message)."""
+    words = " ".join(_redact_word(w) for w in str(exc).split())
+    words = _SECRET_WORD.sub(lambda m: m[1] + m[2] + "<redacted>", words)
+    message = "".join(
+        c.encode("unicode_escape").decode("ascii") if unicodedata.category(c) == "Cc" else c
+        for c in words
+    )
+    if len(message) > _ERROR_TEXT_MAX:
+        message = message[: _ERROR_TEXT_MAX - 1] + "…"
+    text = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    if trace and exc.__traceback__ is not None:
+        frames = "".join(traceback.format_tb(exc.__traceback__)).rstrip()
+        text += "\nTraceback (most recent call last):\n" + frames
+    return text
