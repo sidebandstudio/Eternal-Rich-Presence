@@ -120,7 +120,10 @@ def _validate_fields(values: dict) -> str | None:
     redirect = values["SPOTIFY_REDIRECT_URI"]
     # Blank is fine: the writer substitutes the default redirect URI.
     if redirect:
-        parts = urllib.parse.urlsplit(redirect)
+        try:
+            parts = urllib.parse.urlsplit(redirect)
+        except ValueError:  # e.g. an unmatched "[" in an IPv6 host
+            return "Spotify Redirect URI must start with http:// or https://"
         if parts.scheme not in ("http", "https") or not parts.hostname:
             return "Spotify Redirect URI must start with http:// or https://"
         try:
