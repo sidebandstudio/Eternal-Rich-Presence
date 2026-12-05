@@ -51,8 +51,9 @@ def _label_texts(node):
 
 
 def _tray_menu():
-    """{"": top-level labels, "Settings": its labels, "Dev": its labels},
-    read from the pystray.Menu(...) calls in main.py."""
+    """{"": top-level labels, <submenu label>: its labels, ...}, read from
+    the pystray.Menu(...) calls in main.py: a submenu is named by the label
+    of the MenuItem that opens it."""
     menus, submenu_of = {}, {}
     for node in ast.walk(ast.parse(_read("main.py"))):
         if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)):
@@ -68,15 +69,22 @@ def _tray_menu():
                     submenu_of[item.args[1].id] = texts[0]
         menus[node.targets[0].id] = labels
     tree = {submenu_of.get(var, ""): labels for var, labels in menus.items()}
-    assert set(tree) == {"", "Settings", "Dev"}, tree.keys()
+    assert "" in tree and len(tree) == len(menus), tree.keys()  # one root, named submenus
     return tree
 
 
-def _ui_texts():
-    """Every text= string in the setup window (its buttons and labels)."""
+def _ui_buttons():
+    """The text of every button in the setup window: text= of a *Button(...)
+    call (tk.Button, ttk.Button), not of labels or other widgets."""
     texts = set()
     for node in ast.walk(ast.parse(_read("setup_gui.py"))):
-        for kw in getattr(node, "keywords", []):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if not name.endswith("Button"):
+            continue
+        for kw in node.keywords:
             if kw.arg == "text" and isinstance(kw.value, ast.Constant):
                 texts.add(kw.value.value)
     return texts
@@ -84,19 +92,25 @@ def _ui_texts():
 
 def _check_path(path, tree, where):
     parent, _, child = path.partition(" > ")
+    assert parent in tree and parent, f"{where}: no tray submenu {parent!r} ({path})"
     assert child in tree[parent], f"{where}: {parent} has no item {child!r}"
 
 
+# Paths in other programs' settings the README points to (Discord's).
+_OTHER_PROGRAM_PATHS = {"User Settings > Activity Privacy"}
+
+
 def test_menu_paths_name_real_items_under_their_parent():
-    """Explicit menu paths: **Settings > X** or **Dev > X** in the README,
-    "tray > Dev > X" in the changelog. The parents and items come from
-    main.py; no particular item has to be mentioned."""
+    """Every "X > Y" menu path: bold in the README, "tray > X > Y" in the
+    changelog, whatever X is. X must be one of the tray's submenus and Y
+    an item in it, both as main.py builds them; no particular path has to
+    be mentioned."""
     tree = _tray_menu()
-    parents = "|".join(re.escape(p) for p in tree if p)
-    for path in re.findall(rf"\*\*((?:{parents}) > [^*]+)\*\*", _read("README.md")):
-        _check_path(path, tree, "README")
+    for path in re.findall(r"\*\*([^*>]+ > [^*]+)\*\*", _read("README.md")):
+        if path not in _OTHER_PROGRAM_PATHS:
+            _check_path(path, tree, "README")
     item = r"[A-Z][\w&-]*(?: [A-Z&][\w&-]*)*"
-    for path in re.findall(rf"tray > ((?:{parents}) > {item})", _read("CHANGELOG.md")):
+    for path in re.findall(rf"tray > ({item} > {item})", _read("CHANGELOG.md")):
         _check_path(path, tree, "CHANGELOG")
 
 
@@ -125,7 +139,7 @@ def _button_references(readme):
 
 
 def test_ui_references_name_controls_that_exist():
-    tree, ui = _tray_menu(), _ui_texts()
+    tree, buttons = _tray_menu(), _ui_buttons()
     readme = _read("README.md")
     for label in _menu_item_references(readme):
         if " > " in label:
@@ -133,7 +147,7 @@ def test_ui_references_name_controls_that_exist():
         else:
             assert label in tree[""], f"README: no top-level tray item {label!r}"
     for label in _button_references(readme):
-        assert label in ui, f"README: the setup window has no button {label!r}"
+        assert label in buttons, f"README: the setup window has no button {label!r}"
 
 
 def test_the_tray_table_names_real_items():
@@ -239,6 +253,7 @@ def _logger_places(tmp_path, monkeypatch):
     import app_info
 
     temp = tmp_path / "temp"
+    temp.mkdir()  # the last-resort case writes straight into it
     blocker = tmp_path / "not-a-folder"
     blocker.write_text("x")  # a folder can't be made under a file
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp))
