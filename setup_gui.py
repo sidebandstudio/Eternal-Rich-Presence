@@ -15,9 +15,8 @@ touching a text editor.
 """
 
 import os
-import tkinter as tk
+import urllib.parse
 import webbrowser
-from tkinter import font as tkfont
 
 from app_info import (
     APP_AUTHOR,
@@ -27,6 +26,7 @@ from app_info import (
     EMBEDDED_CLIENT_ID,
     PLACEHOLDER_CLIENT_ID,
     config_path,
+    is_valid_client_id,
 )
 from logger import get_logger
 from utils import read_config_values, render_config, resource_path, write_config_file
@@ -82,6 +82,54 @@ def _write_config(
     return cfg_path
 
 
+# Generous: real values are 32-character Spotify ids, short asset keys and
+# short URLs. The cap stops a stray multi-megabyte paste reaching config.py.
+_MAX_FIELD_LEN = 256
+
+_FIELD_LABELS = {
+    "ASSET_KEY": "Discord Art Asset Key",
+    "SPOTIFY_CLIENT_ID": "Spotify Client ID",
+    "SPOTIFY_CLIENT_SECRET": "Spotify Client Secret",
+    "SPOTIFY_REDIRECT_URI": "Spotify Redirect URI",
+}
+
+
+def _validate_fields(values: dict) -> str | None:
+    """Return the message for the first invalid field, or None if all pass.
+
+    ``values`` holds the stripped form text keyed by config name. Every field
+    is an ASCII identifier, key or URL; pasted spaces, line breaks, smart
+    quotes or other Unicode used to be saved as-is and then failed later,
+    out of sight, in pypresence or the Spotify sign-in.
+    """
+    cid = values["CLIENT_ID"]
+    if not cid or cid == PLACEHOLDER_CLIENT_ID:
+        return "Discord Client ID is required."
+    if not is_valid_client_id(cid):
+        return "Discord Client ID must be the 17-20 digit number from the Developer Portal."
+    if not values["ASSET_KEY"]:
+        return "Discord Art Asset Key is required."
+    for key, label in _FIELD_LABELS.items():
+        value = values[key]
+        if len(value) > _MAX_FIELD_LEN:
+            return f"{label} is too long."
+        if not (value.isascii() and value.isprintable()) or any(c.isspace() for c in value):
+            return f"{label} contains spaces or characters it can't have."
+    if bool(values["SPOTIFY_CLIENT_ID"]) != bool(values["SPOTIFY_CLIENT_SECRET"]):
+        return "Fill in both Spotify Client ID and Client Secret, or leave both blank."
+    redirect = values["SPOTIFY_REDIRECT_URI"]
+    # Blank is fine: the writer substitutes the default redirect URI.
+    if redirect:
+        parts = urllib.parse.urlsplit(redirect)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return "Spotify Redirect URI must start with http:// or https://"
+        try:
+            _ = parts.port  # raises ValueError for a non-numeric or out-of-range port
+        except ValueError:
+            return "Spotify Redirect URI has an invalid port."
+    return None
+
+
 def _load_existing() -> dict:
     """Current config values for prefilling the form (defaults when absent)."""
     values = read_config_values()
@@ -104,6 +152,11 @@ def _load_existing() -> dict:
 
 def run_setup_gui() -> bool:
     """Show the settings window. Returns True if the user saved valid config."""
+    # Imported here so the validation and config helpers above stay
+    # importable (and testable) on a Python without Tk.
+    import tkinter as tk
+    from tkinter import font as tkfont
+
     saved = [False]
 
     root = tk.Tk()
@@ -458,38 +511,19 @@ def run_setup_gui() -> bool:
     status_label.pack(fill="x", padx=30, pady=(0, 4))
 
     def _on_save():
-        cid = fields["CLIENT_ID"].get().strip() or EMBEDDED_CLIENT_ID
-        if not cid or cid == PLACEHOLDER_CLIENT_ID:
-            status_var.set("Discord Client ID is required.")
-            return
-        if not cid.isdigit():
-            status_var.set(
-                "Discord Client ID must be a number — copy it from the Developer Portal."
-            )
-            return
-        asset_key = fields["ASSET_KEY"].get().strip()
-        if not asset_key:
-            status_var.set("Discord Art Asset Key is required.")
-            return
-
-        sp_id = fields["SPOTIFY_CLIENT_ID"].get().strip()
-        sp_secret = fields["SPOTIFY_CLIENT_SECRET"].get().strip()
-        sp_redirect = fields["SPOTIFY_REDIRECT_URI"].get().strip()
-        spotify_values = [sp_id, sp_secret]
-        if any(spotify_values) and not all(spotify_values):
-            status_var.set("Fill in both Spotify Client ID and Client Secret, or leave both blank.")
-            return
-        # Blank is fine — the writer substitutes the default redirect URI.
-        if sp_redirect and not sp_redirect.startswith(("http://", "https://")):
-            status_var.set("Spotify Redirect URI must start with http:// or https://")
+        values = {key: entry.get().strip() for key, entry in fields.items()}
+        values["CLIENT_ID"] = values["CLIENT_ID"] or EMBEDDED_CLIENT_ID
+        error = _validate_fields(values)
+        if error:
+            status_var.set(error)
             return
         try:
             _write_config(
-                client_id=cid,
-                asset_key=asset_key,
-                sp_id=sp_id,
-                sp_secret=sp_secret,
-                sp_redirect=sp_redirect,
+                client_id=values["CLIENT_ID"],
+                asset_key=values["ASSET_KEY"],
+                sp_id=values["SPOTIFY_CLIENT_ID"],
+                sp_secret=values["SPOTIFY_CLIENT_SECRET"],
+                sp_redirect=values["SPOTIFY_REDIRECT_URI"],
                 auto_accept=auto_accept_var.get(),
                 cover_upload=cover_upload_var.get(),
             )

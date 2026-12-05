@@ -79,7 +79,6 @@ def test_atomic_write_leaves_no_temp_file(tmp_path):
 
 
 def test_gui_writer_preserves_privacy_toggles(tmp_path):
-    pytest.importorskip("tkinter")
     from setup_gui import _write_config
 
     path = str(tmp_path / "config.py")
@@ -117,7 +116,6 @@ def test_update_config_values_rejects_unknown_keys(tmp_path):
 
 
 def test_gui_writer_accepts_explicit_toggles(tmp_path):
-    pytest.importorskip("tkinter")
     from setup_gui import _write_config
 
     path = str(tmp_path / "config.py")
