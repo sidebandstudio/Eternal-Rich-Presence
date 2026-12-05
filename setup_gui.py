@@ -14,8 +14,8 @@ their Discord Client ID and optional Spotify credentials without
 touching a text editor.
 """
 
+import hashlib
 import os
-import shutil
 import urllib.parse
 import webbrowser
 
@@ -26,7 +26,6 @@ from app_info import (
     DEFAULT_ASSET_KEY,
     EMBEDDED_CLIENT_ID,
     PLACEHOLDER_CLIENT_ID,
-    config_load_error,
     config_path,
     is_valid_client_id,
 )
@@ -60,18 +59,13 @@ def _write_config(
 
     Rendering goes through utils.render_config — repr-escaped values and the
     full canonical key set. The privacy toggles come from the GUI checkboxes;
-    when None they are preserved from the existing file (rewriting used to
-    silently reset them), or written off if that file can't be read. The
-    write is atomic, so a failure mid-save can't leave a truncated config.py.
+    when None they are preserved from the existing file through the core
+    reader (rewriting used to silently reset them). The core writer is atomic
+    and keeps a .bak copy of a file that didn't load cleanly.
     """
     cfg_path = cfg_path or config_path()
     if auto_accept is None or cover_upload is None:
-        # Probe first: read_config_values logs the load error's message, which
-        # can quote the file (a secret with its quotes removed, say).
-        if config_load_error(cfg_path):
-            existing = {"AUTO_ACCEPT_JOIN_REQUESTS": False, "COVER_ART_UPLOAD": False}
-        else:
-            existing = read_config_values(cfg_path)
+        existing = read_config_values(cfg_path)
     if auto_accept is None:
         auto_accept = existing["AUTO_ACCEPT_JOIN_REQUESTS"]
     if cover_upload is None:
@@ -150,48 +144,74 @@ _FORM_KEYS = (
 )
 
 
-def _initial_state(cfg_path: str) -> tuple[dict, bool, bool, str | None]:
-    """What the form shows: (field values, auto-accept, cover upload, problem).
+class ConfigChangedError(RuntimeError):
+    """config.py changed on disk while the setup window was open."""
 
-    ``problem`` is the exception type name when config.py exists but can't be
-    loaded. Then nothing from the file is shown and both privacy toggles
-    start off. The file's real settings are unknown, and showing the defaults
-    (toggles on) as the user's own let Save turn cover uploads back on and
-    drop the Spotify keys without a word."""
-    problem = config_load_error(cfg_path)
-    if problem:
-        log.warning("config.py is unreadable (%s); not prefilling setup", problem)
-        out = dict.fromkeys(_FORM_KEYS, "")
-        auto_accept = cover_upload = False
-    else:
-        values = read_config_values(cfg_path)
-        out = {key: str(values[key]) for key in _FORM_KEYS}
-        auto_accept = values["AUTO_ACCEPT_JOIN_REQUESTS"]
-        cover_upload = values["COVER_ART_UPLOAD"]
+
+def _file_identity(path: str) -> tuple | None:
+    """(size, mtime_ns, SHA-256 of the bytes) of config.py, or None if it
+    doesn't exist. The hash catches an edit that keeps size and timestamp."""
+    try:
+        stat = os.stat(path)
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return ("unreadable", type(e).__name__)
+    return (stat.st_size, stat.st_mtime_ns, digest)
+
+
+def _initial_state(cfg_path: str) -> tuple[dict, bool, bool, str | None, tuple | None]:
+    """What the form opens with: (field values, auto-accept, cover upload,
+    warning, file identity).
+
+    Everything comes from one core-reader snapshot. For a damaged file that
+    is every value that could be recovered (a recovered field is never
+    blanked), unreadable privacy settings read as off, and the warning names
+    the unreadable settings, never their values. The identity is taken
+    before the read, so any later change makes Save refuse."""
+    identity = _file_identity(cfg_path)
+    values = read_config_values(cfg_path)
+    out = {key: str(values[key]) for key in _FORM_KEYS}
     if not out["CLIENT_ID"] or out["CLIENT_ID"] == PLACEHOLDER_CLIENT_ID:
         out["CLIENT_ID"] = EMBEDDED_CLIENT_ID or ""
     if not out["ASSET_KEY"]:
         out["ASSET_KEY"] = DEFAULT_ASSET_KEY
-    return out, auto_accept, cover_upload, problem
+    notice = None
+    if getattr(values, "recovered", False):
+        names = ", ".join(getattr(values, "unreadable", ()))
+        unreadable = (
+            f"These settings couldn't be read and show defaults: {names}. "
+            if names
+            else "Some lines couldn't be read. "
+        )
+        notice = (
+            f"config.py didn't load cleanly. {unreadable}Check the form before "
+            "saving; the old file is kept beside it as a .bak copy."
+        )
+    return (
+        out,
+        bool(values["AUTO_ACCEPT_JOIN_REQUESTS"]),
+        bool(values["COVER_ART_UPLOAD"]),
+        notice,
+        identity,
+    )
 
 
-def _backup_unreadable(cfg_path: str) -> str:
-    """Copy an unreadable config.py aside (config.py.bak, then .bak2, ...)
-    before it is replaced, never overwriting an earlier backup."""
-    backup, n = cfg_path + ".bak", 2
-    while os.path.exists(backup):
-        backup, n = f"{cfg_path}.bak{n}", n + 1
-    shutil.copy2(cfg_path, backup)
-    return backup
-
-
-def _save_config(values: dict, auto_accept: bool, cover_upload: bool, cfg_path: str) -> str:
-    """Write the validated form to config.py, keeping a copy of the old file
-    first if it can't be read. A failed backup raises, so nothing is written."""
-    problem = config_load_error(cfg_path)
-    if problem:
-        backup = _backup_unreadable(cfg_path)
-        log.warning("Kept the unreadable config.py (%s) as %s", problem, backup)
+def _save_config(
+    values: dict,
+    auto_accept: bool,
+    cover_upload: bool,
+    cfg_path: str,
+    opened_identity: tuple | None,
+) -> str:
+    """Write the validated form through the core writer, which makes the one
+    backup of a damaged file. Raises ConfigChangedError, writing nothing, if
+    config.py changed since the form opened: saving would overwrite a repair
+    (or other edit) made in the meantime without a backup."""
+    if _file_identity(cfg_path) != opened_identity:
+        raise ConfigChangedError("config.py changed while Setup was open")
     return _write_config(
         client_id=values["CLIENT_ID"],
         asset_key=values["ASSET_KEY"],
@@ -301,7 +321,9 @@ def run_setup_gui() -> bool:
     sep.pack(fill="x", padx=30, pady=(12, 16))
 
     cfg_path = config_path()
-    existing, auto_accept_initial, cover_upload_initial, config_problem = _initial_state(cfg_path)
+    existing, auto_accept_initial, cover_upload_initial, config_notice, opened_identity = (
+        _initial_state(cfg_path)
+    )
 
     fields: dict[str, tk.Entry] = {}
     secret_shown = tk.BooleanVar(value=False)
@@ -354,14 +376,10 @@ def run_setup_gui() -> bool:
     )
     intro.pack(fill="x", padx=30, pady=(0, 16))
 
-    if config_problem:
+    if config_notice:
         tk.Label(
             content,
-            text=(
-                f"config.py couldn't be read ({config_problem}), so your saved settings "
-                "aren't shown and both privacy options start off. Saving keeps the old "
-                "file beside it as config.py.bak and writes a new one."
-            ),
+            text=config_notice,
             font=label_font,
             fg=_ACCENT,
             bg=_BG,
@@ -579,7 +597,7 @@ def run_setup_gui() -> bool:
     tray_hint.pack(fill="x", padx=30, pady=(0, 8))
 
     status_var = tk.StringVar(
-        value=f"config.py couldn't be read ({config_problem})." if config_problem else ""
+        value="config.py didn't load cleanly; see the note above." if config_notice else ""
     )
     status_label = tk.Label(
         bottom,
@@ -601,9 +619,17 @@ def run_setup_gui() -> bool:
             status_var.set(error)
             return
         try:
-            _save_config(values, auto_accept_var.get(), cover_upload_var.get(), cfg_path)
+            _save_config(
+                values, auto_accept_var.get(), cover_upload_var.get(), cfg_path, opened_identity
+            )
             saved[0] = True
             root.destroy()
+        except ConfigChangedError:
+            status_var.set(
+                "config.py changed while Setup was open, so nothing was saved. "
+                "Close Setup and open it again to see the current settings."
+            )
+            log.warning("Setup save refused: config.py changed while the form was open")
         except Exception as e:
             status_var.set(f"Save failed: {e}")
             log.error("Setup GUI save failed: %s", type(e).__name__)

@@ -136,6 +136,7 @@ def _fake_modules(host):
     class DiscordPresence:
         def __init__(self, client_id, asset_key="", cover_upload=True):
             host.record(("presence", client_id))
+            host.cover_upload = cover_upload
             self.is_connected = False
             self.current_track = None
 
@@ -154,7 +155,7 @@ def _fake_modules(host):
             self.is_connected = False
 
         def set_cover_upload(self, enabled):
-            pass
+            host.cover_upload = enabled
 
     presence = types.ModuleType("presence")
     presence.DiscordPresence = DiscordPresence
@@ -163,6 +164,7 @@ def _fake_modules(host):
     class DiscordEventListener:
         def __init__(self, client_id, on_join, auto_accept=True):
             host.on_join = on_join
+            host.auto_accept = auto_accept
 
         def start(self):
             host.record("listener started")
@@ -171,7 +173,7 @@ def _fake_modules(host):
             host.record("listener stopped")
 
         def set_auto_accept(self, enabled):
-            pass
+            host.auto_accept = enabled
 
     events = types.ModuleType("discord_events")
     events.DiscordEventListener = DiscordEventListener
@@ -190,6 +192,10 @@ def host(monkeypatch, tmp_path):
     h = FakeHost()
     for name, module in _fake_modules(h).items():
         monkeypatch.setitem(sys.modules, name, module)
+    # A real Tk window would block the test run; tests that want setup fake it.
+    no_setup = types.ModuleType("setup_gui")
+    no_setup.run_setup_gui = lambda: pytest.fail("the setup window would open")
+    monkeypatch.setitem(sys.modules, "setup_gui", no_setup)
 
     cfg = tmp_path / "config.py"
     monkeypatch.setattr(main, "_config_path", lambda: str(cfg))
@@ -467,3 +473,109 @@ def test_repeated_poll_error_logs_one_traceback(host, monkeypatch, log_text):
     assert text.count("Poll error (will retry)") == 2
     assert text.count("Traceback") == 2
     assert text.count("Poll error repeated") >= 5
+
+
+# --- config snapshots: the shell reads only through the core reader ---------
+
+CFG_SECRET = "sk_live_4f9a8b7c6d5e"
+CFG_SPOTIFY_ID = "0123456789abcdef0123456789abcdef"
+DAMAGED_CFG = (
+    'CLIENT_ID = "1475237860218241064"\n'
+    f'SPOTIFY_CLIENT_ID = "{CFG_SPOTIFY_ID}"\n'
+    f"SPOTIFY_CLIENT_SECRET = {CFG_SECRET} oops\n"
+    "AUTO_ACCEPT_JOIN_REQUESTS = maybe()\n"
+    "COVER_ART_UPLOAD = False\n"
+)
+
+
+def _sentinel_config(host, tmp_path):
+    """A valid config.py that leaves a file behind if anything executes it."""
+    sentinel = tmp_path / "config-was-executed"
+    host.cfg.write_text(
+        f"import pathlib\npathlib.Path({str(sentinel)!r}).write_text('x')\n"
+        + utils.render_config(client_id=EMBEDDED_CLIENT_ID),
+        encoding="utf-8",
+    )
+    return sentinel
+
+
+def _click(icon, *path):
+    item = _menu_action(icon, *path)
+    item.action(icon, item)
+
+
+def test_host_mode_and_tray_toggles_never_execute_config(host, monkeypatch, tmp_path):
+    sentinel = _sentinel_config(host, tmp_path)
+
+    def toggle_then_exit(icon):
+        _click(icon, "Settings", "Show Album Art")
+        _click(icon, "Settings", "Auto-Accept Join Requests")
+        icon.stop()
+
+    host.on_ready = toggle_then_exit
+    assert _run_main(monkeypatch) == 0
+    assert not sentinel.exists()
+    assert "config" not in sys.modules
+    assert host.cover_upload is False and host.auto_accept is False
+
+
+def test_link_launch_and_clear_never_execute_config(host, monkeypatch, tmp_path):
+    sentinel = _sentinel_config(host, tmp_path)
+    monkeypatch.setattr(main.webbrowser, "open", lambda url: True)
+    assert _run_main(monkeypatch, "eternalrp://sync?track=Song&artist=A&pos=1") == 0
+
+    class Presence:
+        def __init__(self, client_id):
+            host.record(("clear for", client_id))
+
+        def connect(self):
+            pass
+
+        def clear(self, pid=None):
+            pass
+
+        def update(self, **kw):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "pypresence", types.SimpleNamespace(Presence=Presence))
+    monkeypatch.setattr(main.time, "sleep", lambda _s: None)
+    assert _run_main(monkeypatch, "--clear") == 0
+    assert ("clear for", EMBEDDED_CLIENT_ID) in host.events
+    assert not sentinel.exists()
+    assert "config" not in sys.modules
+
+
+def test_damaged_config_runs_on_recovered_values_with_a_warning(host, monkeypatch, log_text):
+    host.cfg.write_text(DAMAGED_CFG, encoding="utf-8")
+    assert _run_main(monkeypatch) == 0
+    assert ("presence", "1475237860218241064") in host.events
+    assert host.cover_upload is False  # recovered as a real False
+    assert host.auto_accept is False  # unreadable, so off
+    warning = [b for b in host.boxes if "couldn't be read" in b]
+    assert warning and "SPOTIFY_CLIENT_SECRET" in warning[0]
+    assert "AUTO_ACCEPT_JOIN_REQUESTS" in warning[0]
+    assert CFG_SECRET not in "\n".join(host.boxes) and CFG_SECRET not in log_text()
+
+
+def test_tray_toggle_writes_one_core_snapshot_after_an_external_edit(host, monkeypatch, log_text):
+    _write_valid_config(host)
+
+    def damage_then_toggle(icon):
+        host.cfg.write_text(DAMAGED_CFG, encoding="utf-8")  # edited in Notepad meanwhile
+        _click(icon, "Settings", "Show Album Art")  # on at startup, so now off
+        icon.stop()
+
+    host.on_ready = damage_then_toggle
+    assert _run_main(monkeypatch) == 0
+    saved = utils.read_config_values(str(host.cfg))
+    assert not saved.recovered
+    assert saved["COVER_ART_UPLOAD"] is False
+    assert saved["SPOTIFY_CLIENT_ID"] == CFG_SPOTIFY_ID  # recovered values carried over
+    assert saved["AUTO_ACCEPT_JOIN_REQUESTS"] is False  # never re-enabled
+    backups = sorted(p.name for p in host.cfg.parent.iterdir() if p.name.endswith(".bak"))
+    assert backups == ["config.py.bak"]
+    assert (host.cfg.parent / "config.py.bak").read_text(encoding="utf-8") == DAMAGED_CFG
+    assert CFG_SECRET not in log_text()

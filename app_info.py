@@ -73,22 +73,3 @@ def is_valid_client_id(value: object) -> bool:
     """
     text = str(value).strip() if value is not None else ""
     return 17 <= len(text) <= 20 and text.isascii() and text.isdigit()
-
-
-def config_load_error(path: str | None = None) -> str | None:
-    """Name of the exception that stops config.py loading, or None when it
-    loads or doesn't exist.
-
-    Only the type name is returned, never the message: Python's messages can
-    quote the file, so a secret whose quotes were removed by hand would show
-    up in full in a NameError.
-    """
-    path = path or config_path()
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, encoding="utf-8") as f:
-            exec(compile(f.read(), path, "exec"), {})
-    except Exception as e:
-        return type(e).__name__
-    return None

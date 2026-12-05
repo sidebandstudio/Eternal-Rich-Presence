@@ -13,7 +13,6 @@ here needs Windows, a display, Discord or Spotify."""
 import logging
 import os
 import sys
-import types
 import urllib.parse
 
 import pytest
@@ -74,42 +73,38 @@ def test_single_instance_degrades_off_windows():
     main._release_single_instance()  # no handle held: a no-op
 
 
-def _fake_config(monkeypatch, **values):
-    monkeypatch.setitem(sys.modules, "config", types.SimpleNamespace(**values))
-
-
-def test_configured_client_id_normalizes(monkeypatch):
-    _fake_config(monkeypatch, CLIENT_ID=" 1475237860218241064 ")
-    assert main._configured_client_id() == "1475237860218241064"
-    _fake_config(monkeypatch, CLIENT_ID=1475237860218241064)  # unquoted in Notepad
-    assert main._configured_client_id() == "1475237860218241064"
+def test_configured_client_id_normalizes():
+    assert main._configured_client_id({"CLIENT_ID": " 1475237860218241064 "}) == (
+        "1475237860218241064"
+    )
+    # Unquoted in Notepad: the core reader returns it as a string.
+    assert main._configured_client_id({"CLIENT_ID": "1475237860218241064"}) == (
+        "1475237860218241064"
+    )
 
 
 @pytest.mark.parametrize("value", [None, "", "YOUR_DISCORD_CLIENT_ID", "abc", "١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧"])
-def test_configured_client_id_rejects_garbage(monkeypatch, value):
-    _fake_config(monkeypatch, CLIENT_ID=value)
-    assert main._configured_client_id() == ""
+def test_configured_client_id_rejects_garbage(value):
+    assert main._configured_client_id({"CLIENT_ID": value}) == ""
 
 
 def test_configured_client_id_survives_broken_config(monkeypatch, tmp_path, caplog):
-    (tmp_path / "config.py").write_text(
-        'CLIENT_ID = "1475237860218241064"\nSPOTIFY_CLIENT_SECRET = "sekrit\n', encoding="utf-8"
-    )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.delitem(sys.modules, "config", raising=False)
+    cfg = tmp_path / "config.py"
+    cfg.write_text('CLIENT_ID = "1475237860218241064"\nSPOTIFY_CLIENT_SECRET = "sekrit\n', "utf-8")
+    monkeypatch.setattr(main, "_config_path", lambda: str(cfg))
     erp_log = logging.getLogger("erp")  # propagate=False, so attach directly
     erp_log.addHandler(caplog.handler)
     try:
-        assert main._configured_client_id() == ""
+        # The core reader recovers the id from the intact line.
+        assert main._configured_client_id() == "1475237860218241064"
     finally:
         erp_log.removeHandler(caplog.handler)
-        sys.modules.pop("config", None)
-    assert "unreadable" in caplog.text
+    assert "did not load cleanly" in caplog.text
     assert "sekrit" not in caplog.text
 
 
-def test_configured_client_id_without_config(monkeypatch):
-    monkeypatch.setitem(sys.modules, "config", None)  # import raises ImportError
+def test_configured_client_id_without_config(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "_config_path", lambda: str(tmp_path / "missing.py"))
     assert main._configured_client_id() == ""
 
 

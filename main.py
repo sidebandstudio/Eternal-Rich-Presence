@@ -55,7 +55,6 @@ from app_info import (
     DEFAULT_SPOTIFY_REDIRECT_URI,
     EMBEDDED_CLIENT_ID,
     PLACEHOLDER_CLIENT_ID,
-    config_load_error,
     is_valid_client_id,
 )
 from logger import get_log_path, get_logger
@@ -161,42 +160,30 @@ def _next_poll_interval(state: str, idle_polls: int) -> int:
     return POLL_INTERVAL_SEC
 
 
-def _reload_config() -> None:
-    """Force the next ``import config`` to see the file's current contents.
+def _read_config():
+    """One snapshot of config.py from the core reader (utils), which parses
+    the file and never imports or executes it.
 
-    A file broken since the last load drops the module instead of raising,
-    and only the error type is logged: the message can quote config.py (a
-    NameError names a secret whose quotes were removed)."""
-    if "config" in sys.modules:
-        import importlib
+    Each operation (startup, a tray toggle, a link launch, --clear) takes all
+    its settings from one snapshot, so an edit made part-way through can't
+    mix two versions of the file. A damaged file yields the values that
+    could be recovered, with unreadable privacy settings reading as off."""
+    from utils import read_config_values
 
-        try:
-            importlib.reload(sys.modules["config"])
-        except Exception as e:
-            log.warning("config.py is unreadable (%s)", type(e).__name__)
-            sys.modules.pop("config", None)
+    return read_config_values(_config_path())
 
 
-_UNREADABLE_CONFIG_MSG = (
-    "config.py couldn't be read, so the setting wasn't changed.\n\n"
-    "Fix it with Dev > Open Config File, or save it again from Dev > Open Setup."
-)
-
-
-def _set_config_values(**changes) -> bool:
-    """Apply tray quick-toggles to config.py. Returns False, writing nothing,
-    when the file can't be read: utils.update_config_values would replace it
-    with defaults, dropping the Spotify keys and turning cover uploads on."""
-    path = _config_path()
-    problem = config_load_error(path)
-    if problem:
-        log.warning("Not changing config.py: it is unreadable (%s)", problem)
-        return False
-    from utils import update_config_values
-
-    update_config_values(path, **changes)
-    _reload_config()
-    return True
+def _damaged_config_message(values) -> str:
+    """Warning for a config.py that didn't load cleanly: setting names only,
+    never values (those can be secrets)."""
+    names = ", ".join(getattr(values, "unreadable", ())) or "none (other lines were damaged)"
+    return (
+        "config.py didn't load cleanly, so some settings couldn't be read: "
+        f"{names}.\n\n"
+        "EternalRichPresence is running with the settings it could read; privacy "
+        "options it couldn't read are off. Open Dev > Open Setup to check them "
+        "and save a clean file (the old one is kept as a .bak copy)."
+    )
 
 
 def _create_default_config() -> None:
@@ -508,31 +495,11 @@ def _spawn_in_new_console(args: list[str]) -> int:
     return 0
 
 
-def _config_bool(name: str, default: bool = True) -> bool:
-    """Read a boolean setting from config.py, returning ``default`` if unset."""
-    try:
-        import config
-
-        return bool(getattr(config, name, default))
-    except Exception:
-        return default
-
-
-def _configured_client_id() -> str:
-    """CLIENT_ID from config.py, normalized, or "" when missing, broken,
-    still the placeholder, or not a Discord id.
-
-    Catches everything: a hand-edited config.py with a syntax error must not
-    crash a CLI path, and the crash traceback would copy the offending line
-    of config.py, possibly the Spotify client secret, into the log."""
-    try:
-        from config import CLIENT_ID
-    except ImportError:
-        return ""
-    except Exception as e:
-        log.warning("config.py is unreadable (%s)", type(e).__name__)
-        return ""
-    cid = str(CLIENT_ID).strip() if CLIENT_ID is not None else ""
+def _configured_client_id(values=None) -> str:
+    """CLIENT_ID from a config snapshot (read now if not given), normalized,
+    or "" when missing, still the placeholder, or not a Discord id."""
+    values = _read_config() if values is None else values
+    cid = str(values.get("CLIENT_ID") or "").strip()
     return cid if is_valid_client_id(cid) else ""
 
 
@@ -561,27 +528,25 @@ def _register_discord_handler(cid: str) -> None:
         log.warning("Discord protocol registration error: %s", type(e).__name__)
 
 
-def _build_spotify_provider():
-    """Construct a SpotifyProvider from config, or None if unconfigured.
+def _build_spotify_provider(values=None, interactive: bool = True):
+    """Construct a SpotifyProvider from a config snapshot (read now if not
+    given), or None if Spotify isn't configured.
 
     Shared by host mode and listener mode so the Spotify bootstrap (creds,
     redirect default, provider construction) lives in exactly one place.
+    ``interactive=False`` never starts a browser sign-in.
     """
-    try:
-        from config import SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET
-    except Exception:
-        # Covers a missing config.py and one corrupted by hand-editing alike.
+    values = _read_config() if values is None else values
+    client_id = str(values.get("SPOTIFY_CLIENT_ID") or "").strip()
+    secret = str(values.get("SPOTIFY_CLIENT_SECRET") or "").strip()
+    if not (client_id and secret):
         return None
-    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
-        return None
-    try:
-        from config import SPOTIFY_REDIRECT_URI
-    except ImportError:
-        SPOTIFY_REDIRECT_URI = DEFAULT_SPOTIFY_REDIRECT_URI
-    redirect = SPOTIFY_REDIRECT_URI or DEFAULT_SPOTIFY_REDIRECT_URI
+    redirect = str(values.get("SPOTIFY_REDIRECT_URI") or "").strip()
     from providers.spotify import SpotifyProvider
 
-    return SpotifyProvider(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, redirect)
+    return SpotifyProvider(
+        client_id, secret, redirect or DEFAULT_SPOTIFY_REDIRECT_URI, interactive=interactive
+    )
 
 
 def run_listener_mode(uri: str, spotify_provider=None) -> int:
@@ -718,7 +683,6 @@ def run_host_mode() -> int:
     # exists yet, write one so the setup GUI can be skipped.
     if EMBEDDED_CLIENT_ID and not os.path.isfile(cfg_path):
         _create_default_config()
-        _reload_config()
         log.info("Created config with embedded Discord Client ID")
 
     # Resolve and validate CLIENT_ID on a live path: a missing config, or one
@@ -727,7 +691,10 @@ def run_host_mode() -> int:
     # An unquoted, garbage or syntactically broken CLIENT_ID (a plausible
     # Notepad edit) routes into the setup GUI, which rewrites the file, rather
     # than crashing every launch or failing silently in pypresence.
-    CLIENT_ID = _configured_client_id()
+    # Every setting this run uses comes from this one snapshot (re-read only
+    # after Setup rewrites the file).
+    cfg = _read_config()
+    CLIENT_ID = _configured_client_id(cfg)
 
     if not CLIENT_ID:
         log.info("Config missing or incomplete — launching setup GUI")
@@ -738,8 +705,8 @@ def run_host_mode() -> int:
                 log.info("Setup cancelled by user")
                 return 1
             setup_completed = True
-            _reload_config()
-            CLIENT_ID = _configured_client_id()
+            cfg = _read_config()
+            CLIENT_ID = _configured_client_id(cfg)
             if not CLIENT_ID:
                 _msgbox("Discord Client ID is still not set. Please try again.")
                 return 1
@@ -754,6 +721,15 @@ def run_host_mode() -> int:
             )
             return 1
 
+    if getattr(cfg, "recovered", False):
+        _msgbox(_damaged_config_message(cfg), "Settings Need Attention", info=True)
+
+    # Tray toggles flip these and write them through the core writer.
+    settings = {
+        "COVER_ART_UPLOAD": bool(cfg["COVER_ART_UPLOAD"]),
+        "AUTO_ACCEPT_JOIN_REQUESTS": bool(cfg["AUTO_ACCEPT_JOIN_REQUESTS"]),
+    }
+
     _register_discord_handler(CLIENT_ID)
 
     from manager import ProviderManager
@@ -762,7 +738,7 @@ def run_host_mode() -> int:
     spotify_provider = None
 
     try:
-        spotify_provider = _build_spotify_provider()
+        spotify_provider = _build_spotify_provider(cfg)
         if spotify_provider is not None:
             provider_list.append(spotify_provider)
             log.info("Spotify provider loaded")
@@ -786,17 +762,12 @@ def run_host_mode() -> int:
 
     mgr = ProviderManager(provider_list)
 
-    try:
-        from config import ASSET_KEY
-    except Exception:
-        ASSET_KEY = DEFAULT_ASSET_KEY
-
     from presence import DiscordConnectionError, DiscordPresence
 
     dp = DiscordPresence(
         CLIENT_ID,
-        asset_key=(ASSET_KEY or DEFAULT_ASSET_KEY).strip(),
-        cover_upload=_config_bool("COVER_ART_UPLOAD", True),
+        asset_key=str(cfg["ASSET_KEY"] or DEFAULT_ASSET_KEY).strip() or DEFAULT_ASSET_KEY,
+        cover_upload=settings["COVER_ART_UPLOAD"],
     )
 
     def _cleanup():
@@ -821,7 +792,7 @@ def run_host_mode() -> int:
         evt_listener = DiscordEventListener(
             CLIENT_ID,
             _on_join_event,
-            auto_accept=_config_bool("AUTO_ACCEPT_JOIN_REQUESTS", True),
+            auto_accept=settings["AUTO_ACCEPT_JOIN_REQUESTS"],
         )
         evt_listener.start()
         log.info("Discord event listener started")
@@ -1094,36 +1065,42 @@ def run_host_mode() -> int:
             else:
                 _msgbox("Couldn't update 'Start with Windows'. Check the log for details.")
 
+        def _toggle_setting(key: str) -> bool | None:
+            """Flip a privacy setting. The menu shows ``settings``, so that is
+            what the click flips; update_config_values reads the rest of the
+            file once, in the same call, and writes it through the core
+            writer (which backs up a damaged file first). Returns the new
+            value, or None if it couldn't be saved."""
+            new_value = not settings[key]
+            try:
+                from utils import update_config_values
+
+                update_config_values(_config_path(), **{key: new_value})
+            except Exception as e:
+                log.error("Could not update %s: %s", key, type(e).__name__)
+                _msgbox("The setting couldn't be saved. Check the log for details.")
+                return None
+            settings[key] = new_value
+            return new_value
+
         def _cover_upload_checked(_item):
-            return _config_bool("COVER_ART_UPLOAD", True)
+            return settings["COVER_ART_UPLOAD"]
 
         def on_toggle_cover_upload(_icon, _item):
-            new_value = not _config_bool("COVER_ART_UPLOAD", True)
-            try:
-                if not _set_config_values(COVER_ART_UPLOAD=new_value):
-                    _msgbox(_UNREADABLE_CONFIG_MSG)
-                    return
+            new_value = _toggle_setting("COVER_ART_UPLOAD")
+            if new_value is not None:
                 dp.set_cover_upload(new_value)
                 log.info("Album art %s", "enabled" if new_value else "disabled")
-            except Exception as e:
-                log.error("Could not update COVER_ART_UPLOAD: %s", type(e).__name__)
-                _msgbox("The setting couldn't be saved. Check the log for details.")
 
         def _auto_accept_checked(_item):
-            return _config_bool("AUTO_ACCEPT_JOIN_REQUESTS", True)
+            return settings["AUTO_ACCEPT_JOIN_REQUESTS"]
 
         def on_toggle_auto_accept(_icon, _item):
-            new_value = not _config_bool("AUTO_ACCEPT_JOIN_REQUESTS", True)
-            try:
-                if not _set_config_values(AUTO_ACCEPT_JOIN_REQUESTS=new_value):
-                    _msgbox(_UNREADABLE_CONFIG_MSG)
-                    return
+            new_value = _toggle_setting("AUTO_ACCEPT_JOIN_REQUESTS")
+            if new_value is not None:
                 if evt_listener is not None:
                     evt_listener.set_auto_accept(new_value)
                 log.info("Auto-accept join requests %s", "enabled" if new_value else "disabled")
-            except Exception as e:
-                log.error("Could not update AUTO_ACCEPT_JOIN_REQUESTS: %s", type(e).__name__)
-                _msgbox("The setting couldn't be saved. Check the log for details.")
 
         def on_help(_icon, _item):
             webbrowser.open(APP_REPO_URL)
