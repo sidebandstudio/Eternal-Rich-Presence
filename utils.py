@@ -8,11 +8,14 @@
 
 import ast
 import contextlib
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -274,6 +277,168 @@ def resource_path(name: str) -> str | None:
     return src if os.path.isfile(src) else None
 
 
+# ---------------------------------------------------------------------------
+# Artwork requests: a total deadline and an optional send gate.
+# Socket timeouts bound each read, not the request: a host that drips one
+# byte at a time kept the artwork worker busy indefinitely.
+# ---------------------------------------------------------------------------
+
+# Per socket operation; the total deadline is passed per request.
+_SOCKET_TIMEOUT = 5.0
+
+
+class _NotAdmitted(Exception):
+    """The caller's gate declined to send the request."""
+
+
+def _shutdown(sock) -> None:
+    # socket.socket's own shutdown: SSLSocket.shutdown() would also drop its
+    # TLS state under a thread that may be reading.
+    with contextlib.suppress(OSError):
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+class _Guard:
+    """One request's total deadline and send gate.
+
+    When the deadline passes, every socket the request opened is shut down,
+    which ends whatever read or write is blocked on it.
+    """
+
+    def __init__(self, deadline: float, gate):
+        self.gate = gate
+        self.expired = False
+        self._lock = threading.Lock()
+        self._socks: list = []
+        self._timer = threading.Timer(deadline, self._expire)
+        self._timer.daemon = True
+
+    def watch(self, sock) -> None:
+        with self._lock:
+            self._socks.append(sock)
+            expired = self.expired
+        if expired:
+            _shutdown(sock)
+
+    def _expire(self) -> None:
+        with self._lock:
+            self.expired = True
+            socks = list(self._socks)
+        for sock in socks:
+            _shutdown(sock)
+
+    def __enter__(self):
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._timer.cancel()
+        with self._lock:
+            self._socks.clear()
+
+
+class _WatchedTLS:
+    """SSLContext stand-in that puts the TLS socket under the guard before
+    its handshake, so the handshake is bounded too."""
+
+    def __init__(self, context, guard):
+        self._context = context
+        self._guard = guard
+
+    def __getattr__(self, name):
+        return getattr(self._context, name)
+
+    def wrap_socket(self, sock, server_hostname=None, **kw):
+        tls = self._context.wrap_socket(
+            sock, server_hostname=server_hostname, do_handshake_on_connect=False, **kw
+        )
+        self._guard.watch(tls)
+        tls.do_handshake()
+        return tls
+
+
+class _GuardedConnection:
+    """http.client connection mixin: sockets go under the guard, and the
+    request (its first send after connecting) leaves only through the gate."""
+
+    def __init__(self, *args, guard: _Guard, **kw):
+        super().__init__(*args, **kw)
+        self._guard = guard
+        self._gate_passed = guard.gate is None
+        self._connecting = False
+        create = self._create_connection
+
+        def create_watched(*a, **k):
+            sock = create(*a, **k)
+            guard.watch(sock)
+            return sock
+
+        self._create_connection = create_watched
+        if hasattr(self, "_context"):
+            self._context = _WatchedTLS(self._context, guard)
+
+    def connect(self):
+        self._connecting = True  # a proxy CONNECT is not the request
+        try:
+            super().connect()
+        finally:
+            self._connecting = False
+
+    def send(self, data):
+        if self._gate_passed or self._connecting:
+            return super().send(data)
+        if self.sock is None:
+            self.connect()  # outside the gate: connecting sends nothing
+        self._gate_passed = True
+        if not self._guard.gate(lambda: super(_GuardedConnection, self).send(data)):
+            raise _NotAdmitted("Request not admitted")
+        return None
+
+
+class _GuardedHTTP(_GuardedConnection, http.client.HTTPConnection):
+    pass
+
+
+class _GuardedHTTPS(_GuardedConnection, http.client.HTTPSConnection):
+    pass
+
+
+class _GuardedHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def __init__(self, guard: _Guard):
+        urllib.request.HTTPSHandler.__init__(self)
+        self._guard = guard
+
+    def _connection(self, cls):
+        return lambda host, **kw: cls(host, guard=self._guard, **kw)
+
+    def http_open(self, req):
+        return self.do_open(self._connection(_GuardedHTTP), req)
+
+    def https_open(self, req):
+        return self.do_open(self._connection(_GuardedHTTPS), req, context=self._context)
+
+
+def _fetch(req, deadline: float, read_cap: int, gate=None) -> bytes:
+    """Run ``req`` (urllib: system proxies apply) and return up to
+    ``read_cap`` bytes of the response body, all within ``deadline``
+    seconds. ``gate(send)``, if given, is called once connected and must
+    call ``send()`` for the request to go out, returning True; returning
+    False abandons it (_NotAdmitted). Raises on any failure, TimeoutError
+    when the deadline passed."""
+    with _Guard(deadline, gate) as guard:
+        opener = urllib.request.build_opener(_GuardedHandler(guard))
+        try:
+            with opener.open(req, timeout=min(deadline, _SOCKET_TIMEOUT)) as resp:
+                body = resp.read(read_cap)
+        except Exception:
+            if guard.expired:
+                raise TimeoutError("Request deadline passed") from None
+            raise
+        if guard.expired:
+            raise TimeoutError("Request deadline passed")
+    return body
+
+
 # litterbox rejects some non-browser User-Agents, so uploads use a
 # browser-like UA.
 _UPLOAD_USER_AGENT = (
@@ -303,7 +468,8 @@ def _multipart_post(
     content_type: str,
     filename: str,
     validate: Callable[[str], bool],
-    timeout: float = 10.0,
+    deadline: float = 15.0,
+    gate=None,
 ) -> str | None:
     """POST a multipart/form-data request with one file part.
 
@@ -335,10 +501,9 @@ def _multipart_post(
     req = urllib.request.Request(url, data=b"".join(parts), method="POST")
     req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary.decode())
     req.add_header("User-Agent", _UPLOAD_USER_AGENT)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        # The response should be one short URL; cap the read so a misbehaving
-        # host can't balloon memory.
-        result = resp.read(1024).decode(errors="replace").strip()
+    # The response should be one short URL; cap the read so a misbehaving
+    # host can't balloon memory.
+    result = _fetch(req, deadline, 1024, gate).decode(errors="replace").strip()
     if result and validate(result):
         return result
     return None
@@ -360,9 +525,12 @@ _UPLOAD_HOSTS = (
 )
 
 
-def upload_cover_art(thumbnail_bytes: bytes) -> str | None:
+def upload_cover_art(thumbnail_bytes: bytes, gate=None) -> str | None:
     """Upload image bytes to an expiring public host (litterbox, 24h) and
-    return the URL, or None if the host is down or refuses the upload."""
+    return the URL, or None if the host is down or refuses the upload.
+
+    The upload has a total deadline; ``gate`` (see _fetch) can veto it at
+    the moment it would be sent."""
     if not thumbnail_bytes or len(thumbnail_bytes) > 20 * 1024 * 1024:
         return None
     content_type, ext = _detect_image_format(thumbnail_bytes)
@@ -370,7 +538,6 @@ def upload_cover_art(thumbnail_bytes: bytes) -> str | None:
 
     for host in _UPLOAD_HOSTS:
         try:
-            # Short timeout: this runs on the poll thread.
             url = _multipart_post(
                 host["url"],
                 host["fields"],
@@ -379,16 +546,18 @@ def upload_cover_art(thumbnail_bytes: bytes) -> str | None:
                 content_type,
                 filename,
                 host["validate"],
-                timeout=6.0,
+                gate=gate,
             )
             if url:
                 log.debug("Cover uploaded via %s: %s", host["name"], url)
                 return url
+        except _NotAdmitted:
+            return None
         except urllib.error.HTTPError as e:
-            body = e.read().decode(errors="replace")[:200] if e.fp else ""
-            log.debug("%s upload HTTP %d: %s", host["name"], e.code, body or str(e))
+            # The body is not read: it would be outside the deadline.
+            log.debug("%s upload HTTP %d", host["name"], e.code)
         except Exception as e:
-            log.debug("%s upload failed: %s", host["name"], e)
+            log.debug("%s upload failed: %s", host["name"], type(e).__name__)
 
     log.warning("Cover art upload failed")
     return None
@@ -405,6 +574,7 @@ def public_url_ok(url) -> bool:
 
 
 _ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
+_LOOKUP_DEADLINE = 8.0
 _ITUNES_ART_SIZE = re.compile(r"/\d+x\d+bb\.")
 
 
@@ -454,14 +624,15 @@ def _catalog_links(result: dict) -> dict:
     return {k: (v if public_url_ok(v) else None) for k, v in links.items()}
 
 
-def lookup_itunes_catalog(title: str, artist: str, album: str = "") -> dict | None:
+def lookup_itunes_catalog(title: str, artist: str, album: str = "", gate=None) -> dict | None:
     """Find public artwork and links for a song via Apple's keyless iTunes
     Search API.
 
     Returns a dict with ``cover_url``/``track_url``/``artist_url`` (any may be
     None) on a match, ``{}`` when the catalog has no such song, and None when
-    the lookup itself failed (offline, throttled), so callers can retry later.
-    Only the title and artist are sent, to Apple.
+    the lookup itself failed (offline, throttled, past its deadline, or
+    vetoed by ``gate``; see _fetch), so callers can retry later. Only the
+    title and artist are sent, to Apple.
     """
     title = (title or "").strip()
     if not title:
@@ -473,11 +644,11 @@ def lookup_itunes_catalog(title: str, artist: str, album: str = "") -> dict | No
     req = urllib.request.Request(f"{_ITUNES_SEARCH_URL}?{query}")
     req.add_header("User-Agent", f"{APP_NAME}/1.0")
     try:
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            # A search page is a few KB; cap the read against a broken proxy.
-            payload = json.loads(resp.read(512 * 1024).decode("utf-8", errors="replace"))
+        # A search page is a few KB; cap the read against a broken proxy.
+        body = _fetch(req, _LOOKUP_DEADLINE, 512 * 1024, gate)
+        payload = json.loads(body.decode("utf-8", errors="replace"))
     except Exception as e:
-        log.debug("iTunes catalog lookup failed: %s", e)
+        log.debug("iTunes catalog lookup failed: %s", type(e).__name__)
         return None
     results = payload.get("results") if isinstance(payload, dict) else None
     match = _pick_itunes_result(results, title, artist, album)

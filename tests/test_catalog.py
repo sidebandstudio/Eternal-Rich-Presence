@@ -11,7 +11,6 @@
 and catalog links: exact-song matching, URL hygiene, and fail-soft parsing
 of whatever the network hands back. No real network calls."""
 
-import io
 import json
 import os
 import sys
@@ -80,22 +79,16 @@ def test_public_url_ok():
     assert not public_url_ok(b"https://bytes")
 
 
-class FakeResponse(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
 def fake_urlopen(body, sent):
-    def _open(req, timeout=None):
+    """Stands in for utils._fetch (the deadline-bound urllib request)."""
+
+    def _fetch(req, deadline, read_cap, gate=None):
         sent.append(req.full_url)
         if isinstance(body, Exception):
             raise body
-        return FakeResponse(body)
+        return body[:read_cap]
 
-    return _open
+    return _fetch
 
 
 def test_lookup_returns_links_on_match(monkeypatch):
@@ -111,9 +104,7 @@ def test_lookup_returns_links_on_match(monkeypatch):
             )
         ]
     }
-    monkeypatch.setattr(
-        utils.urllib.request, "urlopen", fake_urlopen(json.dumps(payload).encode(), sent)
-    )
+    monkeypatch.setattr(utils, "_fetch", fake_urlopen(json.dumps(payload).encode(), sent))
     links = lookup_itunes_catalog("Song", "Band", "LP")
     assert links["cover_url"] == "https://is1-ssl.mzstatic.com/a/512x512bb.jpg"
     assert links["track_url"] == "https://music.apple.com/us/album/lp?i=9"
@@ -124,12 +115,12 @@ def test_lookup_returns_links_on_match(monkeypatch):
 
 def test_lookup_distinguishes_miss_from_failure(monkeypatch):
     sent = []
-    monkeypatch.setattr(utils.urllib.request, "urlopen", fake_urlopen(b'{"results": []}', sent))
+    monkeypatch.setattr(utils, "_fetch", fake_urlopen(b'{"results": []}', sent))
     assert lookup_itunes_catalog("Song", "Band") == {}
-    monkeypatch.setattr(utils.urllib.request, "urlopen", fake_urlopen(b"<html>", sent))
+    monkeypatch.setattr(utils, "_fetch", fake_urlopen(b"<html>", sent))
     assert lookup_itunes_catalog("Song", "Band") is None  # garbage body
-    monkeypatch.setattr(utils.urllib.request, "urlopen", fake_urlopen(b"[1, 2]", sent))
+    monkeypatch.setattr(utils, "_fetch", fake_urlopen(b"[1, 2]", sent))
     assert lookup_itunes_catalog("Song", "Band") == {}
-    monkeypatch.setattr(utils.urllib.request, "urlopen", fake_urlopen(OSError("offline"), sent))
+    monkeypatch.setattr(utils, "_fetch", fake_urlopen(OSError("offline"), sent))
     assert lookup_itunes_catalog("Song", "Band") is None
     assert lookup_itunes_catalog("  ", "Band") == {}  # nothing to search for
