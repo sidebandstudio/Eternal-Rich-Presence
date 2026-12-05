@@ -554,6 +554,17 @@ def run_host_mode() -> int:
         )
         return 0
 
+    try:
+        from utils import is_autostart_enabled, set_autostart
+
+        # Same self-heal as the protocol handlers: after the exe is moved or
+        # renamed, the Run entry still pointed at the old path and sign-in
+        # silently started nothing. Only an existing entry is rewritten.
+        if is_autostart_enabled():
+            set_autostart(True)
+    except Exception as e:
+        log.debug("Autostart refresh skipped: %s", e)
+
     setup_completed = False
     cfg_path = _config_path()
 
