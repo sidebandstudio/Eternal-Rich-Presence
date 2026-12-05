@@ -70,3 +70,11 @@ def test_the_log_claims_match_the_code():
     readme = _read("README.md")
     assert "usernames" not in readme and "names of people" not in _read("CHANGELOG.md")
     assert "never leaves your PC" not in readme
+
+
+def test_help_says_what_headless_does_not_cover():
+    import main
+
+    usage = " ".join(main._USAGE.split())
+    assert "ETERNALRP_HEADLESS=1" in usage and "Listen Along browser fallback" in usage
+    assert "Spotify sign-in and the tray's Help item can still open a browser" in usage

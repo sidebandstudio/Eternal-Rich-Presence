@@ -90,8 +90,10 @@ Options:
 
 Run with no arguments to start the tray app.
 
-Testing aid: set ETERNALRP_HEADLESS=1 to run without message boxes (their
-text goes to the log), a console window, registry writes or a browser."""
+Testing aid: ETERNALRP_HEADLESS=1 turns off message boxes (their text goes
+to the log), the move into a console window, registry writes and the Listen
+Along browser fallback. Spotify sign-in and the tray's Help item can still
+open a browser."""
 
 _KNOWN_FLAGS = {
     "--setup",
@@ -247,7 +249,8 @@ def _log_title(text: str) -> str:
 def _headless() -> bool:
     """ETERNALRP_HEADLESS=1, a testing aid for running main.py as a real
     process: message boxes are only logged, nothing respawns in a console,
-    the registry is never written and no browser opens."""
+    the registry is never written and a Listen Along link opens no browser
+    (Spotify sign-in and the tray's Help item still can)."""
     return os.environ.get(_HEADLESS_ENV) == "1"
 
 
