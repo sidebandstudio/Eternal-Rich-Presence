@@ -71,9 +71,16 @@ class RPCFactory:
         return self.instances[-1]
 
 
-def make_dp(cover_upload=False):
+def INLINE(job):
+    """Run artwork jobs synchronously so tests see their result at once."""
+    job()
+
+
+def make_dp(cover_upload=False, media_runner=INLINE):
     factory = RPCFactory()
-    dp = DiscordPresence("123", cover_upload=cover_upload, rpc_factory=factory)
+    dp = DiscordPresence(
+        "123", cover_upload=cover_upload, rpc_factory=factory, media_runner=media_runner
+    )
     dp.connect()
     return dp, factory
 
@@ -222,7 +229,7 @@ def test_connect_failure_leaves_disconnected():
 def test_small_image_paired_with_cover(monkeypatch):
     monkeypatch.setattr(presence_mod, "upload_cover_art", lambda b: "https://litter.example/a.jpg")
     factory = RPCFactory()
-    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
     dp.connect()
     dp.update(track(cover=b"img-bytes"), "Spotify")
     kw = factory.last.updates[-1]
@@ -246,7 +253,7 @@ def test_upload_failure_backs_off_then_retries(monkeypatch):
         presence_mod, "upload_cover_art", lambda b: calls.append(1) or result["url"]
     )
     factory = RPCFactory()
-    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
     dp.connect()
 
     dp.update(track(cover=b"img"))
@@ -275,7 +282,7 @@ def test_cover_cache_holds_multiple_albums(monkeypatch):
         lambda b: calls.append(b) or f"https://litter.example/{len(calls)}.jpg",
     )
     factory = RPCFactory()
-    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
     dp.connect()
     # Alternating between two albums used to re-upload on every switch
     # (the old cache remembered only the single last hash).
@@ -294,7 +301,7 @@ def test_cover_url_expires_with_host_ttl(monkeypatch):
         lambda b: calls.append(1) or f"https://litter.example/{len(calls)}.jpg",
     )
     factory = RPCFactory()
-    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
     dp.connect()
     dp.update(track(cover=b"img"))
     assert len(calls) == 1
@@ -355,7 +362,7 @@ def test_transient_missing_cover_keeps_cache(monkeypatch):
         lambda b: calls.append(1) or "https://litter.example/c.jpg",
     )
     factory = RPCFactory()
-    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
     dp.connect()
     dp.update(track(cover=b"img"))
     dp._last_update_time = 0
@@ -610,3 +617,142 @@ def test_successful_connect_closes_only_the_orphaned_loop():
     assert loops["init"].closed and not loops["live"].closed
     dp._drop_connection()  # close() failed, but the loop is still released
     assert loops["live"].closed
+
+
+# --- live cover-art toggle vs. an in-flight poll (review finding 4) ----------
+
+APPLE_FOUND = {
+    "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/a/512x512bb.jpg",
+    "track_url": "https://music.apple.com/us/album/x?i=1",
+    "artist_url": "https://music.apple.com/us/artist/y/2",
+}
+
+
+def test_toggle_off_during_lookup_discards_its_result(monkeypatch):
+    dp, factory = make_dp(cover_upload=True)
+
+    def lookup_while_user_opts_out(*key):
+        dp.set_cover_upload(False)  # tray click lands while the request is out
+        return APPLE_FOUND
+
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lookup_while_user_opts_out)
+    monkeypatch.setattr(presence_mod, "upload_cover_art", boom)
+    dp.update(track(cover=b"thumb"), "Apple Music")
+    kw = factory.last.updates[-1]
+    assert kw["large_image"] == "apple_music"
+    assert "details_url" not in kw and "state_url" not in kw
+    assert dp._catalog_cache == {}  # nothing from before the change is kept
+
+
+class Deferred:
+    """Media runner that holds jobs until the test runs them."""
+
+    def __init__(self):
+        self.jobs = []
+
+    def __call__(self, job):
+        self.jobs.append(job)
+
+    def run_all(self):
+        jobs, self.jobs = self.jobs, []
+        for job in jobs:
+            job()
+
+
+def test_queued_lookup_is_not_admitted_after_opt_out(monkeypatch):
+    calls = []
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: calls.append(a))
+    monkeypatch.setattr(presence_mod, "upload_cover_art", boom)
+    runner = Deferred()
+    dp, factory = make_dp(cover_upload=True, media_runner=runner)
+    dp.update(track(cover=b"thumb"), "Apple Music")
+    assert factory.last.updates[-1]["large_image"] == "apple_music"  # pending
+    dp.set_cover_upload(False)
+    runner.run_all()
+    assert calls == []  # never sent to Apple
+    dp._last_update_time = 0
+    dp.update(track(cover=b"thumb"), "Apple Music")
+    assert factory.last.updates[-1]["large_image"] == "apple_music"
+    assert runner.jobs == []  # nothing new queued while off
+
+
+def test_opt_out_between_resolution_and_send_sends_the_icon(monkeypatch):
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: APPLE_FOUND)
+    dp, factory = make_dp(cover_upload=True)
+    real_resolve = dp._resolve_media
+
+    def resolve_then_user_opts_out(t):
+        result = real_resolve(t)
+        dp.set_cover_upload(False)
+        return result
+
+    dp._resolve_media = resolve_then_user_opts_out
+    dp.update(track(), "Apple Music")
+    kw = factory.last.updates[-1]
+    assert kw["large_image"] == "apple_music"
+    assert "details_url" not in kw
+
+
+def test_opt_out_keeps_provider_links_but_not_spotify_art():
+    dp, factory = make_dp(cover_upload=True)
+    t = track(cover_url=SPOTIFY_ART, track_url="https://open.spotify.com/track/1")
+    dp.update(t, "Spotify")
+    assert factory.last.updates[-1]["large_image"] == SPOTIFY_ART
+    dp.set_cover_upload(False)
+    dp.update(t, "Spotify")  # cover change forces an immediate resend
+    kw = factory.last.updates[-1]
+    assert kw["large_image"] == "apple_music"
+    assert kw["details_url"] == "https://open.spotify.com/track/1"
+
+
+def test_re_enabling_does_not_reuse_results_from_before(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        presence_mod, "lookup_itunes_catalog", lambda *a: calls.append(a) or APPLE_FOUND
+    )
+    dp, factory = make_dp(cover_upload=True)
+    dp.update(track())
+    dp.set_cover_upload(False)
+    dp.set_cover_upload(True)
+    dp._last_update_time = 0
+    dp.update(track())
+    assert len(calls) == 2
+    assert factory.last.updates[-1]["large_image"] == APPLE_FOUND["cover_url"]
+
+
+def test_one_job_per_song_while_pending(monkeypatch):
+    runner = Deferred()
+    dp, factory = make_dp(cover_upload=True, media_runner=runner)
+    for _ in range(3):
+        dp._last_update_time = 0
+        dp.update(track())
+    assert len(runner.jobs) == 1
+
+
+def test_default_worker_resolves_off_the_poll_thread(monkeypatch):
+    import threading
+
+    release = threading.Event()
+    seen_threads = []
+
+    def slow_lookup(*key):
+        seen_threads.append(threading.current_thread().name)
+        release.wait(5)
+        return APPLE_FOUND
+
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", slow_lookup)
+    factory = RPCFactory()
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    dp.connect()
+    dp.update(track(), "Apple Music")  # returns while the lookup is pending
+    assert factory.last.updates[-1]["large_image"] == "apple_music"
+    release.set()
+    for _ in range(100):
+        with dp._media_lock:
+            if not dp._media_pending:
+                break
+        presence_mod.time.sleep(0.01)
+    dp.update(track(), "Apple Music")  # artwork changed: sent at once
+    assert factory.last.updates[-1]["large_image"] == APPLE_FOUND["cover_url"]
+    assert seen_threads == ["presence-media"]
+

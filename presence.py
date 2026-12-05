@@ -8,6 +8,7 @@
 
 import hashlib
 import os
+import queue
 import threading
 import time
 import uuid
@@ -77,6 +78,17 @@ def _close_loops(*loops) -> None:
             log.debug("Closing RPC event loop: %s", e)
 
 
+def _art_hash(cover_art) -> str | None:
+    return hashlib.sha1(cover_art).hexdigest() if cover_art else None
+
+
+def _public_links(track_url, artist_url) -> dict:
+    return {
+        "track_url": track_url if public_url_ok(track_url) else None,
+        "artist_url": artist_url if public_url_ok(artist_url) else None,
+    }
+
+
 class DiscordConnectionError(RuntimeError):
     """Raised when Discord RPC needs to be reconnected."""
 
@@ -114,12 +126,24 @@ class DiscordPresence:
         asset_key: str = "apple_music",
         cover_upload: bool = True,
         rpc_factory=None,
+        media_runner=None,
     ):
         self._client_id = client_id
         self._asset_key = asset_key
-        self._cover_upload = cover_upload
+        self._cover_upload = bool(cover_upload)
         # Test seam: builds the underlying RPC client (defaults to pypresence).
         self._rpc_factory = rpc_factory
+        # Artwork lookups and uploads run off the poll thread. Test seam:
+        # ``media_runner(job)`` runs a job (defaults to a worker thread).
+        self._media_runner = media_runner
+        self._media_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._media_thread: threading.Thread | None = None
+        # Guards the cover-art toggle, its generation and every media cache,
+        # so a lookup is admitted, and its result kept, only under the
+        # setting that was in force when it was decided.
+        self._media_lock = threading.Lock()
+        self._media_generation = 0
+        self._media_pending: set = set()
         self._rpc = None
         self._lock = threading.RLock()
         self._cleared = True
@@ -140,8 +164,21 @@ class DiscordPresence:
         self.current_track: TrackInfo | None = None
 
     def set_cover_upload(self, enabled: bool) -> None:
-        """Live-apply the COVER_ART_UPLOAD privacy toggle from the tray."""
-        self._cover_upload = bool(enabled)
+        """Live-apply the COVER_ART_UPLOAD privacy toggle from the tray.
+
+        Takes effect for every lookup or upload not yet started; anything
+        resolved or in flight under the previous setting is discarded.
+        """
+        with self._media_lock:
+            enabled = bool(enabled)
+            if enabled == self._cover_upload:
+                return
+            self._cover_upload = enabled
+            self._media_generation += 1
+            self._catalog_cache.clear()
+            self._cover_cache.clear()
+            self._cover_fail_at.clear()
+            self._media_pending.clear()
 
     @property
     def is_connected(self) -> bool:
@@ -214,10 +251,9 @@ class DiscordPresence:
             self._reset_send_state()
 
     def update(self, track: TrackInfo, provider_name: str = ""):
-        # Resolve cover art and links (catalog lookup, maybe an upload) before
-        # taking the lock, so slow network calls can't stall tray actions
-        # like Pause or Reconnect.
-        cover_url, links = self._resolve_media(track)
+        # Never blocks: artwork not resolved yet is looked up (or uploaded)
+        # on the media worker, and the static icon shows until it is.
+        cover_url, links, media_gen = self._resolve_media(track)
 
         title_raw = (track.title or "").strip() or "Unknown"
         artist_raw = (track.artist or "").strip() or "Unknown Artist"
@@ -252,6 +288,12 @@ class DiscordPresence:
                     seeked = True
             locked_start = computed_start if (track_changed or seeked) else self._locked_start
 
+            with self._media_lock:
+                if media_gen != self._media_generation:
+                    # The cover-art setting changed since the artwork was
+                    # resolved: send the icon and only the provider's links.
+                    cover_url = None
+                    links = _public_links(track.track_url, track.artist_url)
             cover_changed = cover_url != self._last_cover_url_sent
             stale = (now - self._last_update_time) >= self._REFRESH_INTERVAL
             if not (track_changed or seeked or cover_changed or stale):
@@ -352,37 +394,115 @@ class DiscordPresence:
                 log.debug("RPC clear failed, dropping connection: %s", e)
                 self._drop_connection()
 
-    def _resolve_media(self, track: TrackInfo) -> tuple[str | None, dict]:
-        """Return (cover_url, {"track_url", "artist_url"}) for ``track``.
+    def _resolve_media(self, track: TrackInfo) -> tuple[str | None, dict, int]:
+        """Return (cover_url, {"track_url", "artist_url"}, generation).
 
         Cover art prefers a public URL Discord can fetch itself: the
         provider's own (Spotify), then Apple's catalog. Only when neither
-        exists are the artwork bytes uploaded. With the cover-art toggle off
-        nothing is looked up or uploaded, and the static app icon is shown.
+        exists are the artwork bytes uploaded. Lookups and uploads happen on
+        the media worker; until they finish this returns no cover. With the
+        cover-art toggle off nothing is looked up or uploaded.
         """
-        links = {"track_url": track.track_url, "artist_url": track.artist_url}
-        cover_url = None
-        if self._cover_upload:
-            if public_url_ok(track.cover_url):
-                cover_url = track.cover_url
-            else:
-                catalog = self._lookup_catalog(track)
-                for key in links:
-                    links[key] = links[key] or catalog.get(key)
-                cover_url = catalog.get("cover_url") or self._resolve_cover(track.cover_art)
-        return cover_url, {k: (v if public_url_ok(v) else None) for k, v in links.items()}
+        with self._media_lock:
+            gen = self._media_generation
+            if not self._cover_upload or public_url_ok(track.cover_url):
+                cover = track.cover_url if self._cover_upload else None
+                return cover, _public_links(track.track_url, track.artist_url), gen
+            ready, cover_url, catalog = self._cached_media(track)
+            job_key = (self._catalog_key(track), _art_hash(track.cover_art))
+            submit = not ready and job_key not in self._media_pending
+            if submit:
+                self._media_pending.add(job_key)
+        if submit:
+            self._run_media_job(lambda: self._media_job(track, gen, job_key))
+            with self._media_lock:
+                if gen != self._media_generation:
+                    return None, _public_links(track.track_url, track.artist_url), gen
+                # An inline runner (tests) has already filled the caches.
+                ready, cover_url, catalog = self._cached_media(track)
+        links = _public_links(
+            track.track_url or catalog.get("track_url"),
+            track.artist_url or catalog.get("artist_url"),
+        )
+        return cover_url, links, gen
 
-    def _lookup_catalog(self, track: TrackInfo) -> dict:
+    @staticmethod
+    def _catalog_key(track: TrackInfo):
         title = (track.title or "").strip()
         if not title or title == "Unknown":
-            return {}
-        key = (title, (track.artist or "").strip(), (track.album or "").strip())
-        now = time.time()
-        cached = self._catalog_cache.get(key)
-        if cached is not None and now < cached[1]:
-            return cached[0]
+            return None
+        return (title, (track.artist or "").strip(), (track.album or "").strip())
 
-        result = lookup_itunes_catalog(*key)
+    def _cached_media(self, track: TrackInfo) -> tuple[bool, str | None, dict]:
+        """(ready, cover_url, catalog links) from the caches alone.
+
+        ``ready`` is False while a lookup or upload is still worth doing.
+        Call with ``_media_lock`` held.
+        """
+        now = time.time()
+        catalog: dict = {}
+        key = self._catalog_key(track)
+        if key is not None:
+            entry = self._catalog_cache.get(key)
+            if entry is None or now >= entry[1]:
+                return False, None, {}
+            catalog = entry[0]
+        if catalog.get("cover_url"):
+            return True, catalog["cover_url"], catalog
+        art_hash = _art_hash(track.cover_art)
+        if art_hash is None:
+            # Transient missing bytes (e.g. an SMTC thumbnail read timeout):
+            # the upload cache is kept so identical art isn't re-uploaded.
+            return True, None, catalog
+        cached = self._cover_cache.get(art_hash)
+        if cached is not None and (now - cached[1]) < self._COVER_URL_TTL:
+            return True, cached[0], catalog
+        if now < self._cover_fail_at.get(art_hash, 0.0):
+            return True, None, catalog
+        return False, None, catalog
+
+    def _admitted(self, gen: int) -> bool:
+        """Call with ``_media_lock`` held."""
+        return self._cover_upload and gen == self._media_generation
+
+    def _media_job(self, track: TrackInfo, gen: int, job_key) -> None:
+        """Look up, then if needed upload, the artwork for ``track``.
+
+        Each network request is admitted under the lock only if the cover
+        setting is unchanged since ``gen``, and its result is dropped if the
+        setting changed while it was in flight.
+        """
+        try:
+            key = self._catalog_key(track)
+            with self._media_lock:
+                if not self._admitted(gen):
+                    return
+                entry = self._catalog_cache.get(key) if key is not None else None
+                need_lookup = key is not None and (entry is None or time.time() >= entry[1])
+            if need_lookup:
+                result = lookup_itunes_catalog(*key)
+                with self._media_lock:
+                    if not self._admitted(gen):
+                        return
+                    self._store_catalog(key, result)
+
+            with self._media_lock:
+                if not self._admitted(gen):
+                    return
+                ready = self._cached_media(track)[0]
+            if ready:
+                return
+            url = upload_cover_art(track.cover_art)
+            with self._media_lock:
+                if self._admitted(gen):
+                    self._store_upload(_art_hash(track.cover_art), url)
+        finally:
+            with self._media_lock:
+                self._media_pending.discard(job_key)
+
+    def _store_catalog(self, key, result) -> None:
+        """Call with ``_media_lock`` held."""
+        now = time.time()
         if result is None:
             result, valid_until = {}, now + self._CATALOG_RETRY_INTERVAL
         elif not result:
@@ -393,40 +513,44 @@ class DiscordPresence:
         self._catalog_cache[key] = (result, valid_until)
         if len(self._catalog_cache) > self._CATALOG_CACHE_MAX:
             del self._catalog_cache[next(iter(self._catalog_cache))]
-        return result
 
-    def _resolve_cover(self, cover_art: bytes | None) -> str | None:
-        """Upload path: last resort when no public artwork URL exists."""
-        if not self._cover_upload:
-            return None
-        if not cover_art:
-            # Transient missing bytes (e.g. an SMTC thumbnail read timeout):
-            # keep the cache so identical art isn't re-uploaded when it returns.
-            return None
-        thumb_hash = hashlib.sha1(cover_art).hexdigest()
+    def _store_upload(self, art_hash: str, url: str | None) -> None:
+        """Call with ``_media_lock`` held."""
         now = time.time()
-
-        cached = self._cover_cache.get(thumb_hash)
-        if cached is not None and (now - cached[1]) < self._COVER_URL_TTL:
-            return cached[0]
-        if now < self._cover_fail_at.get(thumb_hash, 0.0):
-            return None
-
-        url = upload_cover_art(cover_art)
         if url:
-            self._cover_cache[thumb_hash] = (url, now)
-            self._cover_fail_at.pop(thumb_hash, None)
+            self._cover_cache[art_hash] = (url, now)
+            self._cover_fail_at.pop(art_hash, None)
             if len(self._cover_cache) > self._COVER_CACHE_MAX:
                 oldest = min(self._cover_cache, key=lambda h: self._cover_cache[h][1])
                 del self._cover_cache[oldest]
             log.debug("Cover art uploaded: %s", url)
-            return url
+            return
         # Don't hammer dead hosts every poll, but do retry eventually instead
         # of losing art for the whole album.
-        self._cover_fail_at[thumb_hash] = now + self._UPLOAD_RETRY_INTERVAL
+        self._cover_fail_at[art_hash] = now + self._UPLOAD_RETRY_INTERVAL
         log.warning(
             "Cover art upload failed (hash %s); retrying in %ds",
-            thumb_hash[:8],
+            art_hash[:8],
             self._UPLOAD_RETRY_INTERVAL,
         )
-        return None
+
+    def _run_media_job(self, job) -> None:
+        if self._media_runner is not None:
+            self._media_runner(job)
+            return
+        with self._media_lock:
+            if self._media_thread is None or not self._media_thread.is_alive():
+                self._media_thread = threading.Thread(
+                    target=self._media_loop, daemon=True, name="presence-media"
+                )
+                self._media_thread.start()
+        self._media_queue.put(job)
+
+    def _media_loop(self) -> None:
+        # Blocks on the queue when idle: no wakeups without work.
+        while True:
+            job = self._media_queue.get()
+            try:
+                job()
+            except Exception as e:
+                log.debug("Artwork job failed: %s", type(e).__name__)
