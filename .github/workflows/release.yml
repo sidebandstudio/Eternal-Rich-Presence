@@ -5,70 +5,94 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  test:
-    name: Release gate (lint + tests + version check)
-    runs-on: windows-latest
+  check:
+    name: Tag, version and changelog
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
-      - name: Install runtime deps + tooling
-        run: python -m pip install --upgrade pip pytest ruff==0.15.18 -r requirements.txt
-      - name: Ruff lint
-        run: ruff check .
-      - name: Pytest
-        run: pytest -q
-      - name: Check tag matches app_info.APP_VERSION
-        shell: pwsh
+          python-version: "3.13"
+      - name: Check the tag matches app_info.APP_VERSION
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          $v = (python -c "from app_info import APP_VERSION; print(APP_VERSION)").Trim()
-          if ("v$v" -ne "${{ github.ref_name }}") {
-            throw "Tag ${{ github.ref_name }} does not match app_info.APP_VERSION ($v)"
-          }
+          version="$(python -c 'from app_info import APP_VERSION; print(APP_VERSION)')"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match app_info.APP_VERSION ($version)."
+            exit 1
+          fi
+      - name: Take the release notes from CHANGELOG.md
+        # The section for this version becomes the release body. It must
+        # exist, have content, and carry a release date, so a tag pushed
+        # before the changelog was finished fails here instead of publishing.
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: python
+        run: |
+          import os, pathlib, re, sys
 
-  build-release:
-    name: Build exe + publish release
-    needs: test
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+          version = os.environ["TAG"].removeprefix("v")
+          heading = re.compile(r"^##\s+\[" + re.escape(version) + r"\]")
+          dated = re.compile(r"^##\s+\[[^\]]+\]\s+-\s+\d{4}-\d{2}-\d{2}\s*$")
+          notes, capturing, found = [], False, None
+          for line in pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines():
+              if line.startswith("## "):
+                  if capturing:
+                      break
+                  if heading.match(line):
+                      capturing, found = True, line
+                  continue
+              if capturing:
+                  notes.append(line)
+          body = "\n".join(notes).strip()
+          if found is None or not body:
+              print(f"::error::CHANGELOG.md has no '## [{version}]' section with content.")
+              sys.exit(1)
+          if not dated.match(found):
+              print(f"::error::Date the changelog heading as '## [{version}] - YYYY-MM-DD' before tagging.")
+              sys.exit(1)
+          pathlib.Path("release_notes.md").write_text(body + "\n", encoding="utf-8")
+      - uses: actions/upload-artifact@v7
         with:
-          python-version: "3.11"
-      - name: Build portable exe
-        # build.ps1 installs its own deps (requirements.txt + pyinstaller) and
-        # produces EternalRichPresence.exe at the repo root. Its flags are the
-        # source of truth for the exe and are intentionally not overridden here.
-        shell: pwsh
-        run: .\build.ps1
-      - name: Generate SHA256 checksums
-        shell: pwsh
+          name: release-notes
+          path: release_notes.md
+          if-no-files-found: error
+
+  ci:
+    name: CI
+    # Lint, tests on Linux and Windows, and the exe build with its smoke test.
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish GitHub release
+    needs: [check, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the exe CI built and tested
+        uses: actions/download-artifact@v8
+        with:
+          name: EternalRichPresence-${{ github.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+      - name: SHA-256 checksum
         run: |
-          $h = Get-FileHash EternalRichPresence.exe -Algorithm SHA256
-          "$($h.Hash)  EternalRichPresence.exe" | Set-Content SHA256SUMS.txt -Encoding ASCII
-      - name: Extract release notes from CHANGELOG.md
-        shell: pwsh
-        run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
-          $out = @()
-          $capture = $false
-          foreach ($line in Get-Content CHANGELOG.md) {
-            if ($line -match "^##\s+\[$([regex]::Escape($version))\]") { $capture = $true; continue }
-            if ($capture -and $line -match "^##\s+\[") { break }
-            if ($capture) { $out += $line }
-          }
-          if (-not $out) { $out = @("Release ${{ github.ref_name }}") }
-          Set-Content -Path release_notes.md -Value $out -Encoding UTF8
-      - name: Publish GitHub Release
-        # Pinned by commit SHA (tag v2): this workflow has contents:write and
-        # publishes user-facing binaries, so mutable action refs are out.
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+          sha256sum EternalRichPresence.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish
+        # Pinned by commit SHA: this job can write to the repository and
+        # publishes the binary users download, so the ref must not move.
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: |
             EternalRichPresence.exe
             SHA256SUMS.txt
           body_path: release_notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
