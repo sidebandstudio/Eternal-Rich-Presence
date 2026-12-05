@@ -129,7 +129,7 @@ def test_gate_sends_the_request_only_when_it_says_so(server):
     s = server(ok(b"fine"))
     calls = []
 
-    def refuse(send):
+    def refuse(cancel):
         calls.append("asked")
         return False
 
@@ -140,8 +140,7 @@ def test_gate_sends_the_request_only_when_it_says_so(server):
     assert s.connections == 1  # connected, but...
     assert s.requests == []  # ...the request never left
 
-    def admit(send):
-        send()
+    def admit(cancel):
         return True
 
     body = utils._fetch(urllib.request.Request(s.url("/t")), 5.0, 1024, gate=admit)
@@ -173,3 +172,77 @@ def test_upload_gives_up_at_its_deadline_and_honours_the_gate(server, monkeypatc
     assert utils.upload_cover_art(b"\x89PNG\r\n\x1a\nart", gate=lambda send: False) is None
     time.sleep(0.2)
     assert len(s.requests) == before  # vetoed: nothing sent
+
+
+# --- final review, item 4: name resolution and connecting are inside the
+# --- deadline -------------------------------------------------------------------
+
+
+def test_stalled_name_resolution_cannot_outlive_the_deadline(monkeypatch):
+    release = threading.Event()
+    real = socket.getaddrinfo
+
+    def stalled(*args, **kwargs):
+        release.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(utils.socket, "getaddrinfo", stalled)
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            utils._fetch(urllib.request.Request("http://artwork.invalid/x"), 0.3, 1024)
+        # Timed waits can overshoot by a timer tick (~0.2 s seen on macOS);
+        # before the fix this waited for the resolver (10 s here).
+        assert time.monotonic() - started < 0.8
+        # Stuck resolutions hold their slots; later requests fail at once
+        # instead of starting more threads.
+        with pytest.raises(TimeoutError):
+            utils._fetch(urllib.request.Request("http://artwork.invalid/y"), 0.3, 1024)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="stalled"):
+            utils._fetch(urllib.request.Request("http://artwork.invalid/z"), 5.0, 1024)
+        assert time.monotonic() - started < 0.1
+        resolvers = [t for t in threading.enumerate() if t.name == "erp-resolve"]
+        assert len(resolvers) <= 2
+    finally:
+        release.set()
+    for t in [t for t in threading.enumerate() if t.name == "erp-resolve"]:
+        t.join(5)
+
+
+def test_stalled_connect_cannot_outlive_the_deadline(monkeypatch):
+    seen = []
+
+    class StallingSocket(socket.socket):
+        def connect(self, address):
+            seen.append(self.gettimeout())
+            time.sleep(self.gettimeout() or 0)  # a SYN nobody answers
+            raise TimeoutError("timed out")
+
+    monkeypatch.setattr(utils.socket, "socket", StallingSocket)
+    started = time.monotonic()
+    with pytest.raises((TimeoutError, OSError)):
+        utils._fetch(urllib.request.Request("http://127.0.0.1:9/x"), 0.3, 1024)
+    assert time.monotonic() - started < 0.8
+    assert seen and all(t <= 0.3 for t in seen)
+
+
+def test_cancel_aborts_a_request_waiting_for_its_response(server):
+    hold = threading.Event()
+
+    def never_answer(conn, _req):
+        hold.wait(5)
+
+    s = server(never_answer)
+    cancels = []
+
+    def admit(cancel):
+        cancels.append(cancel)
+        threading.Timer(0.2, cancel).start()
+        return True
+
+    started = time.monotonic()
+    with pytest.raises(utils._NotAdmitted):
+        utils._fetch(urllib.request.Request(s.url()), 5.0, 1024, gate=admit)
+    assert time.monotonic() - started < 1.0
+    hold.set()

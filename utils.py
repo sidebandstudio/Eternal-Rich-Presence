@@ -14,8 +14,10 @@ import os
 import re
 import shutil
 import socket
+import struct
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -422,54 +424,79 @@ def resource_path(name: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Artwork requests: a total deadline and an optional send gate.
+# Artwork requests: a total deadline, an optional send gate, cancellation.
 # Socket timeouts bound each read, not the request: a host that drips one
-# byte at a time kept the artwork worker busy indefinitely.
+# byte at a time kept the artwork worker busy indefinitely, and a stalled
+# resolver or connect was outside every timeout.
 # ---------------------------------------------------------------------------
 
 # Per socket operation; the total deadline is passed per request.
 _SOCKET_TIMEOUT = 5.0
+# getaddrinfo() cannot be interrupted, so it runs on a helper thread the
+# request stops waiting for at its deadline. During a resolver outage each
+# stuck helper holds a slot; with none free a request fails at once instead
+# of adding another thread.
+_RESOLVER_SLOTS = threading.BoundedSemaphore(2)
 
 
 class _NotAdmitted(Exception):
-    """The caller's gate declined to send the request."""
+    """The caller's gate declined the request, or cancelled it."""
 
 
-def _shutdown(sock) -> None:
-    # socket.socket's own shutdown: SSLSocket.shutdown() would also drop its
-    # TLS state under a thread that may be reading.
+def _abort_socket(sock) -> None:
+    """Stop all traffic on ``sock`` without closing it under its user.
+
+    SO_LINGER 0 makes the eventual close a reset that discards unsent data;
+    socket.socket's own shutdown (SSLSocket.shutdown() would also drop its
+    TLS state under a thread that may be using it) wakes a blocked read or
+    write at once."""
+    linger = struct.pack("HH" if os.name == "nt" else "ii", 1, 0)
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
     with contextlib.suppress(OSError):
         socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
 
 class _Guard:
-    """One request's total deadline and send gate.
+    """One request's total deadline, send gate and cancellation.
 
-    When the deadline passes, every socket the request opened is shut down,
-    which ends whatever read or write is blocked on it.
+    When the deadline passes or cancel() is called, every socket the request
+    opened (or opens later) is aborted, which ends whatever read or write is
+    blocked on it.
     """
 
     def __init__(self, deadline: float, gate):
         self.gate = gate
         self.expired = False
+        self.cancelled = False
+        self._ends_at = time.monotonic() + deadline
         self._lock = threading.Lock()
         self._socks: list = []
-        self._timer = threading.Timer(deadline, self._expire)
+        self._timer = threading.Timer(deadline, self._stop, args=("expired",))
         self._timer.daemon = True
+
+    def remaining(self) -> float:
+        if self.expired or self.cancelled:
+            return 0.0
+        return max(0.0, self._ends_at - time.monotonic())
 
     def watch(self, sock) -> None:
         with self._lock:
             self._socks.append(sock)
-            expired = self.expired
-        if expired:
-            _shutdown(sock)
+            stopped = self.expired or self.cancelled
+        if stopped:
+            _abort_socket(sock)
 
-    def _expire(self) -> None:
+    def cancel(self) -> None:
+        """Abort the request now (never blocks: safe under a caller's lock)."""
+        self._stop("cancelled")
+
+    def _stop(self, why: str) -> None:
         with self._lock:
-            self.expired = True
+            setattr(self, why, True)
             socks = list(self._socks)
         for sock in socks:
-            _shutdown(sock)
+            _abort_socket(sock)
 
     def __enter__(self):
         self._timer.start()
@@ -479,6 +506,57 @@ class _Guard:
         self._timer.cancel()
         with self._lock:
             self._socks.clear()
+
+
+def _resolve(host: str, port: int, timeout: float) -> list:
+    if timeout <= 0:
+        raise TimeoutError("Request deadline passed")
+    if not _RESOLVER_SLOTS.acquire(blocking=False):
+        raise TimeoutError("Name resolution is stalled")
+    done = threading.Event()
+    box: dict = {}
+
+    def run():
+        try:
+            box["infos"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except Exception as e:
+            box["error"] = e
+        finally:
+            _RESOLVER_SLOTS.release()
+            done.set()
+
+    threading.Thread(target=run, daemon=True, name="erp-resolve").start()
+    if not done.wait(timeout):
+        raise TimeoutError("Name resolution timed out")
+    if "error" in box:
+        raise box["error"]
+    return box["infos"]
+
+
+def _connect(guard: _Guard, address, timeout, source_address=None) -> socket.socket:
+    """socket.create_connection() with name resolution and connecting inside
+    the guard's deadline, and every socket under the guard."""
+    host, port = address
+    per_op = timeout if isinstance(timeout, (int, float)) else _SOCKET_TIMEOUT
+    infos = _resolve(host, port, guard.remaining())
+    last_error: OSError = TimeoutError("Request deadline passed")
+    for family, kind, proto, _name, addr in infos:
+        remaining = guard.remaining()
+        if remaining <= 0:
+            break
+        sock = socket.socket(family, kind, proto)
+        guard.watch(sock)
+        try:
+            sock.settimeout(min(per_op, remaining))
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(addr)
+            sock.settimeout(per_op)
+            return sock
+        except OSError as e:
+            last_error = e
+            sock.close()
+    raise last_error
 
 
 class _WatchedTLS:
@@ -502,22 +580,19 @@ class _WatchedTLS:
 
 
 class _GuardedConnection:
-    """http.client connection mixin: sockets go under the guard, and the
-    request (its first send after connecting) leaves only through the gate."""
+    """http.client connection mixin: connecting runs under the guard, and the
+    request (its first send after connecting) leaves only if the gate admits
+    it. The gate is asked before, never during, the send: no network wait
+    happens under a lock the gate takes."""
 
     def __init__(self, *args, guard: _Guard, **kw):
         super().__init__(*args, **kw)
         self._guard = guard
         self._gate_passed = guard.gate is None
         self._connecting = False
-        create = self._create_connection
-
-        def create_watched(*a, **k):
-            sock = create(*a, **k)
-            guard.watch(sock)
-            return sock
-
-        self._create_connection = create_watched
+        self._create_connection = lambda address, timeout=None, source_address=None: _connect(
+            guard, address, timeout, source_address
+        )
         if hasattr(self, "_context"):
             self._context = _WatchedTLS(self._context, guard)
 
@@ -534,9 +609,9 @@ class _GuardedConnection:
         if self.sock is None:
             self.connect()  # outside the gate: connecting sends nothing
         self._gate_passed = True
-        if not self._guard.gate(lambda: super(_GuardedConnection, self).send(data)):
+        if not self._guard.gate(self._guard.cancel):
             raise _NotAdmitted("Request not admitted")
-        return None
+        return super().send(data)
 
 
 class _GuardedHTTP(_GuardedConnection, http.client.HTTPConnection):
@@ -564,20 +639,29 @@ class _GuardedHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
 
 def _fetch(req, deadline: float, read_cap: int, gate=None) -> bytes:
     """Run ``req`` (urllib: system proxies apply) and return up to
-    ``read_cap`` bytes of the response body, all within ``deadline``
-    seconds. ``gate(send)``, if given, is called once connected and must
-    call ``send()`` for the request to go out, returning True; returning
-    False abandons it (_NotAdmitted). Raises on any failure, TimeoutError
-    when the deadline passed."""
+    ``read_cap`` bytes of the response body, all of it (name resolution and
+    connecting included) within ``deadline`` seconds.
+
+    ``gate(cancel)``, if given, is called once connected, before anything
+    is sent: returning True lets the request go out, False abandons it.
+    ``cancel()`` aborts the request at any later point, from any thread,
+    without blocking. Raises on any failure: _NotAdmitted when refused or
+    cancelled, TimeoutError when the deadline passed."""
     with _Guard(deadline, gate) as guard:
         opener = urllib.request.build_opener(_GuardedHandler(guard))
         try:
             with opener.open(req, timeout=min(deadline, _SOCKET_TIMEOUT)) as resp:
                 body = resp.read(read_cap)
-        except Exception:
-            if guard.expired:
+        except Exception as e:
+            if guard.cancelled:
+                raise _NotAdmitted("Request cancelled") from None
+            if guard.remaining() <= 0:
                 raise TimeoutError("Request deadline passed") from None
+            if isinstance(getattr(e, "reason", None), TimeoutError):
+                raise e.reason from None  # urllib's wrapper around ours
             raise
+        if guard.cancelled:
+            raise _NotAdmitted("Request cancelled")
         if guard.expired:
             raise TimeoutError("Request deadline passed")
     return body
@@ -674,7 +758,7 @@ def upload_cover_art(thumbnail_bytes: bytes, gate=None) -> str | None:
     return the URL, or None if the host is down or refuses the upload.
 
     The upload has a total deadline; ``gate`` (see _fetch) can veto it at
-    the moment it would be sent."""
+    the moment it would be sent and cancel it while it runs."""
     if not thumbnail_bytes or len(thumbnail_bytes) > 20 * 1024 * 1024:
         return None
     content_type, ext = _detect_image_format(thumbnail_bytes)
