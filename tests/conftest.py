@@ -22,15 +22,19 @@ or opts in with ``@pytest.mark.allow_side_effects("subprocess", ...)``:
 - ``registry``: HKCU writes (protocol handlers, autostart, any winreg write)
 - ``console``: main.py's respawn into a dedicated console, judged as Windows
   would judge it
+- ``resolver``: a name lookup (forward or reverse) through the machine's
+  resolver; numeric addresses are still parsed
 
 config.py is redirected into the test's tmp_path, the log goes to a per-run
 temporary folder, and a test that leaves a new file in the checkout fails.
 """
 
 import ctypes
+import ipaddress
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -48,7 +52,7 @@ if REPO not in sys.path:
 _RUN_DIR = tempfile.mkdtemp(prefix="erp-tests-")
 os.environ["LOCALAPPDATA"] = _RUN_DIR
 
-_KINDS = {"subprocess", "startfile", "msgbox", "registry", "console"}
+_KINDS = {"subprocess", "startfile", "msgbox", "registry", "console", "resolver"}
 
 
 def pytest_configure(config):
@@ -120,6 +124,29 @@ def _no_real_side_effects(request, monkeypatch, tmp_path):
     monkeypatch.delenv("ETERNALRP_OWN_CONSOLE", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
 
+    if "resolver" not in allowed:
+
+        def numeric(host) -> bool:
+            if host is None:
+                return True
+            if isinstance(host, bytes):
+                host = host.decode("ascii", "replace")
+            try:
+                ipaddress.ip_address(str(host).strip("[]").split("%")[0])
+                return True
+            except ValueError:
+                return False
+
+        real_getaddrinfo = socket.getaddrinfo
+
+        def getaddrinfo(host, *args, **kwargs):
+            if not numeric(host):
+                blocked("resolver", f"socket.getaddrinfo({host!r})")
+            return real_getaddrinfo(host, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+        for name in ("gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getfqdn"):
+            monkeypatch.setattr(socket, name, guard("resolver", f"socket.{name}"))
     if "subprocess" not in allowed:
         monkeypatch.setattr(subprocess, "Popen", guard("subprocess", "subprocess.Popen"))
         monkeypatch.setattr(subprocess, "run", guard("subprocess", "subprocess.run"))

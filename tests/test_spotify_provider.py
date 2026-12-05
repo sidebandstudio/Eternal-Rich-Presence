@@ -141,6 +141,20 @@ def fake_spotipy(monkeypatch, tmp_path):
     return state
 
 
+def _loopback_server(handler):
+    """A threading HTTP server on 127.0.0.1 that, unlike http.server's,
+    doesn't look its own name up (getfqdn) in the machine's resolver."""
+    import http.server
+    import socketserver
+
+    class Server(http.server.ThreadingHTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    return Server(("127.0.0.1", 0), handler)
+
+
 def make_provider(fake_spotipy, token=True, **kw):
     if token:
         fake_spotipy["token_file"].parent.mkdir(parents=True, exist_ok=True)
@@ -304,7 +318,7 @@ def _serve(status, hits):
         def log_message(self, *a):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = _loopback_server(Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -427,7 +441,7 @@ def test_real_spotipy_server_error_reaches_the_log_as_status_and_type_only():
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = _loopback_server(Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     records = []
 

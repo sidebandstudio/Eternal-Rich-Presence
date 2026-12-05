@@ -178,13 +178,16 @@ def test_upload_gives_up_at_its_deadline_and_honours_the_gate(server, monkeypatc
 # --- deadline -------------------------------------------------------------------
 
 
-def test_stalled_name_resolution_cannot_outlive_the_deadline(monkeypatch):
+def test_stalled_name_resolution_cannot_outlive_the_deadline(monkeypatch, server):
+    """Never reaches the machine's resolver: the stalled lookups end with a
+    synthetic failure, and the last request gets a synthetic address."""
     release = threading.Event()
-    real = socket.getaddrinfo
+    calls = []
 
-    def stalled(*args, **kwargs):
+    def stalled(host, *args, **kwargs):
+        calls.append(host)
         release.wait(10)
-        return real(*args, **kwargs)
+        raise socket.gaierror(socket.EAI_NONAME, "synthetic: no such name")
 
     monkeypatch.setattr(utils.socket, "getaddrinfo", stalled)
     try:
@@ -208,6 +211,19 @@ def test_stalled_name_resolution_cannot_outlive_the_deadline(monkeypatch):
         release.set()
     for t in [t for t in threading.enumerate() if t.name == "erp-resolve"]:
         t.join(5)
+    assert calls == ["artwork.invalid", "artwork.invalid"]
+
+    # Both slots are free again once the stalled calls have returned.
+    assert utils._RESOLVER_SLOTS.acquire(blocking=False)
+    assert utils._RESOLVER_SLOTS.acquire(blocking=False)
+    utils._RESOLVER_SLOTS.release()
+    utils._RESOLVER_SLOTS.release()
+    s = server(ok(b"resolved"))
+    synthetic = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", s.port))]
+    monkeypatch.setattr(utils.socket, "getaddrinfo", lambda *a, **k: synthetic)
+    for name in ("a", "b", "c"):  # more requests than slots, one after another
+        url = f"http://artwork-{name}.invalid:{s.port}/x"
+        assert utils._fetch(urllib.request.Request(url), 5.0, 1024) == b"resolved"
 
 
 def test_stalled_connect_cannot_outlive_the_deadline(monkeypatch):
