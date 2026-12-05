@@ -33,6 +33,7 @@ if sys.platform == "win32":
     win32pipe = pytest.importorskip("win32pipe")
     baseclient = pytest.importorskip("pypresence.baseclient")
 
+import presence as presence_mod  # noqa: E402
 from presence import DiscordConnectionError, DiscordPresence  # noqa: E402
 from providers.base import TrackInfo  # noqa: E402
 
@@ -51,7 +52,9 @@ class FakeDiscordPipe:
     def __init__(self, ready_delay=0.0):
         self.path = f"\\\\.\\pipe\\erp-test-{uuid.uuid4().hex}"
         self.ready_delay = ready_delay
+        self.reply_delay = 0.0
         self.events = []
+        self.activities = []
         self.handle = win32pipe.CreateNamedPipe(
             self.path,
             win32pipe.PIPE_ACCESS_DUPLEX,
@@ -88,6 +91,8 @@ class FakeDiscordPipe:
                         self.handle, frame(1, {"cmd": "DISPATCH", "evt": "READY", "data": {}})
                     )
                 elif op == 1:
+                    self.activities.append((payload.get("args") or {}).get("activity"))
+                    time.sleep(self.reply_delay)
                     ack = {"cmd": payload.get("cmd"), "evt": None, "data": {}}
                     win32file.WriteFile(self.handle, frame(1, ack))
         except pywintypes.error:
@@ -186,3 +191,51 @@ def test_slow_pipe_discovery_is_inside_the_deadline(discord_pipe, monkeypatch):
     if server.events:  # it connected after giving up: closed, never used
         assert wait_until(lambda: ("eof", None) in server.events)
         assert all(op != 1 for op, _ in server.events)
+
+
+ART = "https://is1-ssl.mzstatic.com/image/thumb/a/512x512bb.jpg"
+
+
+def _artwork_presence(monkeypatch):
+    found = {"cover_url": ART, "track_url": None, "artist_url": None}
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **k: found)
+    return DiscordPresence("123", cover_upload=True, media_runner=lambda job: job())
+
+
+def test_opt_out_before_the_write_withdraws_the_artwork_payload(discord_pipe, monkeypatch):
+    server = discord_pipe()
+    dp = _artwork_presence(monkeypatch)
+    dp.connect()
+    real_build = presence_mod.build_join_secret
+
+    def build_then_user_opts_out(*args):
+        toggle = threading.Thread(target=dp.set_cover_upload, args=(False,), daemon=True)
+        toggle.start()
+        toggle.join(2)
+        return real_build(*args)
+
+    monkeypatch.setattr(presence_mod, "build_join_secret", build_then_user_opts_out)
+    dp.update(track(), "Apple Music")
+    assert [a["assets"]["large_image"] for a in server.activities] == ["apple_music"]
+    dp.disconnect()
+
+
+def test_opt_out_does_not_wait_for_a_slow_discord_reply(discord_pipe, monkeypatch):
+    server = discord_pipe()
+    dp = _artwork_presence(monkeypatch)
+    dp.connect()
+    dp.update(track(), "Apple Music")
+    assert server.activities[-1]["assets"]["large_image"] == ART
+    server.reply_delay = 2.0
+    dp._last_update_time = 0
+    sender = threading.Thread(target=dp.update, args=(track(), "Apple Music"), daemon=True)
+    sender.start()
+    assert wait_until(lambda: len(server.activities) == 2)
+    started = time.monotonic()
+    dp.set_cover_upload(False)
+    assert time.monotonic() - started < 0.2
+    sender.join(5)
+    server.reply_delay = 0.0
+    dp.update(track(), "Apple Music")
+    assert server.activities[-1]["assets"]["large_image"] == "apple_music"
+    dp.disconnect()
