@@ -6,194 +6,143 @@
 # Free Software Foundation, either version 3 of the License, or (at your
 # option) any later version. See <https://www.gnu.org/licenses/> for details.
 
-"""An unreadable config.py (here: quotes removed from a Spotify secret, so
-Python's NameError quotes the bare value) must never put the secret in the
-log, must not show defaults as the user's settings, and must not be
-overwritten without a backup. Covers the setup window's state and save, the
-tray quick-toggles, --clear and config reloads. Pure logic, no Tk needed."""
+"""Tests for reading a hand-damaged config.py: secrets stay out of the log,
+every well-formed setting is recovered without executing the file, and a
+rewrite keeps a backup and the recovered values instead of defaults."""
 
 import logging
 import os
 import sys
-import types
-
-import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main  # noqa: E402
-import setup_gui  # noqa: E402
-import utils  # noqa: E402
-from app_info import DEFAULT_ASSET_KEY, EMBEDDED_CLIENT_ID, config_load_error  # noqa: E402
+from utils import (  # noqa: E402
+    _CONFIG_DEFAULTS,
+    read_config_values,
+    render_config,
+    update_config_values,
+    write_config_file,
+)
 
-SECRET = "sk_live_4f9a8b7c6d5e"
-BROKEN = (
+SECRET = "abc123TopSecretValue"
+
+# The user removed the quotes around the Spotify secret: importing this
+# raises NameError naming the secret.
+DAMAGED = (
     'CLIENT_ID = "1475237860218241064"\n'
-    'SPOTIFY_CLIENT_ID = "0123456789abcdef0123456789abcdef"\n'
-    f"SPOTIFY_CLIENT_SECRET = {SECRET}\n"  # the quotes were removed by hand
+    'ASSET_KEY = "my_icon"\n'
+    'SPOTIFY_CLIENT_ID = "spotify-id"\n'
+    f"SPOTIFY_CLIENT_SECRET = {SECRET}\n"
+    'SPOTIFY_REDIRECT_URI = "http://127.0.0.1:9999/callback"\n'
     "AUTO_ACCEPT_JOIN_REQUESTS = False\n"
     "COVER_ART_UPLOAD = False\n"
 )
 
 
-@pytest.fixture
-def log_text():
-    """Everything the app's 'erp' logger writes, as text (it doesn't propagate)."""
-    lines = []
-
-    class _Collect(logging.Handler):
-        def emit(self, record):
-            lines.append(self.format(record))
-
-    handler = _Collect(level=logging.DEBUG)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    erp_log = logging.getLogger("erp")
-    erp_log.addHandler(handler)
-    yield lambda: "\n".join(lines)
-    erp_log.removeHandler(handler)
+def write(tmp_path, text):
+    path = str(tmp_path / "config.py")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
 
 
-@pytest.fixture
-def broken_cfg(tmp_path, monkeypatch):
-    cfg = tmp_path / "config.py"
-    cfg.write_text(BROKEN, encoding="utf-8")
-    monkeypatch.setattr(main, "_config_path", lambda: str(cfg))
-    monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.delitem(sys.modules, "config", raising=False)
-    yield cfg
-    sys.modules.pop("config", None)
+def logged(caplog):
+    return " ".join(r.getMessage() for r in caplog.records)
 
 
-def test_load_error_reports_only_the_type(broken_cfg, tmp_path):
-    assert config_load_error(str(broken_cfg)) == "NameError"
-    assert config_load_error(str(tmp_path / "missing.py")) is None
-    good = tmp_path / "good.py"
-    good.write_text(utils.render_config(client_id="1"), encoding="utf-8")
-    assert config_load_error(str(good)) is None
-
-
-def test_setup_state_for_unreadable_config(broken_cfg, log_text):
-    fields, auto_accept, cover_upload, problem = setup_gui._initial_state(str(broken_cfg))
-    assert problem == "NameError"
-    # Unknown settings start off, not at the defaults' "on".
-    assert auto_accept is False and cover_upload is False
-    assert fields["SPOTIFY_CLIENT_ID"] == "" and fields["SPOTIFY_CLIENT_SECRET"] == ""
-    assert fields["CLIENT_ID"] == EMBEDDED_CLIENT_ID
-    assert fields["ASSET_KEY"] == DEFAULT_ASSET_KEY
-    assert SECRET not in log_text()
-
-
-def test_setup_state_for_readable_config(tmp_path):
-    cfg = tmp_path / "config.py"
-    cfg.write_text(
-        utils.render_config(
-            client_id="1475237860218241064",
-            spotify_client_id="abc",
-            spotify_client_secret="def",
-            auto_accept_join_requests=False,
-            cover_art_upload=True,
-        ),
-        encoding="utf-8",
-    )
-    fields, auto_accept, cover_upload, problem = setup_gui._initial_state(str(cfg))
-    assert problem is None
-    assert fields["SPOTIFY_CLIENT_SECRET"] == "def"
-    assert auto_accept is False and cover_upload is True
-
-
-def test_save_over_unreadable_config_keeps_a_backup(broken_cfg, log_text):
-    values = {
-        "CLIENT_ID": EMBEDDED_CLIENT_ID,
-        "ASSET_KEY": DEFAULT_ASSET_KEY,
-        "SPOTIFY_CLIENT_ID": "",
-        "SPOTIFY_CLIENT_SECRET": "",
-        "SPOTIFY_REDIRECT_URI": "",
-    }
-    setup_gui._save_config(values, False, False, str(broken_cfg))
-    backup = broken_cfg.with_name("config.py.bak")
-    assert backup.read_text(encoding="utf-8") == BROKEN  # byte-for-byte
-    new = utils.read_config_values(str(broken_cfg))
-    assert new["COVER_ART_UPLOAD"] is False and new["AUTO_ACCEPT_JOIN_REQUESTS"] is False
-    assert SECRET not in log_text()
-
-    # A second unreadable save never overwrites the first backup.
-    broken_cfg.write_text(BROKEN.replace(SECRET, "other_bare_value"), encoding="utf-8")
-    setup_gui._save_config(values, False, False, str(broken_cfg))
-    assert backup.read_text(encoding="utf-8") == BROKEN
-    assert "other_bare_value" in broken_cfg.with_name("config.py.bak2").read_text("utf-8")
-
-
-def test_save_over_readable_config_makes_no_backup(tmp_path):
-    cfg = tmp_path / "config.py"
-    cfg.write_text(utils.render_config(client_id="1"), encoding="utf-8")
-    values = {
-        "CLIENT_ID": EMBEDDED_CLIENT_ID,
-        "ASSET_KEY": "k",
-        "SPOTIFY_CLIENT_ID": "",
-        "SPOTIFY_CLIENT_SECRET": "",
-        "SPOTIFY_REDIRECT_URI": "",
-    }
-    setup_gui._save_config(values, True, False, str(cfg))
-    assert sorted(os.listdir(tmp_path)) == ["config.py"]
-
-
-def test_gui_writer_never_reads_an_unreadable_file(broken_cfg, log_text):
-    setup_gui._write_config("1", "k", "", "", "", cfg_path=str(broken_cfg))
-    vals = utils.read_config_values(str(broken_cfg))
-    # Toggles it couldn't read are written off, not reset to on.
+def test_unquoted_secret_is_not_logged_and_other_settings_survive(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    path = write(tmp_path, DAMAGED)
+    vals = read_config_values(path)
+    assert SECRET not in logged(caplog)
+    assert vals["CLIENT_ID"] == "1475237860218241064"
+    assert vals["ASSET_KEY"] == "my_icon"
+    assert vals["SPOTIFY_CLIENT_ID"] == "spotify-id"
+    assert vals["SPOTIFY_REDIRECT_URI"] == "http://127.0.0.1:9999/callback"
+    # The privacy choices are kept, not reset to the permissive defaults.
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False
     assert vals["COVER_ART_UPLOAD"] is False
-    assert SECRET not in log_text()
+    assert vals.recovered is True
+    assert vals.unreadable == ("SPOTIFY_CLIENT_SECRET",)
 
 
-def test_tray_toggle_refuses_to_rewrite_unreadable_config(broken_cfg, log_text):
-    assert main._set_config_values(COVER_ART_UPLOAD=True) is False
-    assert broken_cfg.read_text(encoding="utf-8") == BROKEN
-    assert SECRET not in log_text()
+def test_tray_toggle_on_damaged_config_backs_up_and_keeps_settings(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    path = write(tmp_path, DAMAGED)
+    update_config_values(path, AUTO_ACCEPT_JOIN_REQUESTS=True)
+    backup = path + ".bak"
+    with open(backup, encoding="utf-8") as f:
+        assert f.read() == DAMAGED  # original kept verbatim
+    vals = read_config_values(path)
+    assert vals.recovered is False
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is True  # the change
+    assert vals["SPOTIFY_CLIENT_ID"] == "spotify-id"  # carried across
+    assert vals["COVER_ART_UPLOAD"] is False  # carried across
+    assert vals["CLIENT_ID"] == "1475237860218241064"
+    assert SECRET not in logged(caplog)
 
 
-def test_tray_toggle_updates_readable_config(tmp_path, monkeypatch):
-    cfg = tmp_path / "config.py"
-    cfg.write_text(utils.render_config(client_id="1", cover_art_upload=True), encoding="utf-8")
-    monkeypatch.setattr(main, "_config_path", lambda: str(cfg))
-    assert main._set_config_values(COVER_ART_UPLOAD=False) is True
-    assert utils.read_config_values(str(cfg))["COVER_ART_UPLOAD"] is False
+def test_gui_style_rewrite_of_damaged_config_also_backs_up(tmp_path):
+    path = write(tmp_path, DAMAGED)
+    write_config_file(render_config(client_id="1"), path)
+    assert os.path.isfile(path + ".bak")
 
 
-def test_reload_of_a_config_broken_while_running(broken_cfg, tmp_path, log_text):
-    good = utils.render_config(client_id="1475237860218241064")
-    broken_cfg.write_text(good, encoding="utf-8")
-    import config  # noqa: F401  (loaded while valid)
+def test_existing_backups_are_not_overwritten(tmp_path):
+    path = write(tmp_path, DAMAGED)
+    with open(path + ".bak", "w", encoding="utf-8") as f:
+        f.write("an earlier backup")
+    update_config_values(path, COVER_ART_UPLOAD=False)
+    with open(path + ".bak", encoding="utf-8") as f:
+        assert f.read() == "an earlier backup"
+    with open(str(tmp_path / "config.py.1.bak"), encoding="utf-8") as f:
+        assert f.read() == DAMAGED
 
-    broken_cfg.write_text(BROKEN + "\n# changed\n", encoding="utf-8")
-    main._reload_config()  # must not raise
-    assert "config" not in sys.modules
-    assert "NameError" in log_text()
-    assert SECRET not in log_text()
+
+def test_clean_config_rewrite_makes_no_backup(tmp_path):
+    path = write(tmp_path, render_config(client_id="1", cover_art_upload=False))
+    update_config_values(path, AUTO_ACCEPT_JOIN_REQUESTS=False)
+    assert sorted(os.listdir(str(tmp_path))) == ["config.py"]
+    vals = read_config_values(path)
+    assert vals.recovered is False and vals.unreadable == ()
 
 
-def test_clear_with_unreadable_config(broken_cfg, monkeypatch, log_text):
-    used = []
+def test_syntax_error_recovers_the_parsable_lines(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    path = write(
+        tmp_path,
+        'CLIENT_ID = "42"\n'
+        f'SPOTIFY_CLIENT_SECRET = "{SECRET}\n'  # unterminated
+        "COVER_ART_UPLOAD = False\n",
+    )
+    vals = read_config_values(path)
+    assert vals["CLIENT_ID"] == "42"
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals.unreadable == ("SPOTIFY_CLIENT_SECRET",)
+    assert SECRET not in logged(caplog)
 
-    class Presence:
-        def __init__(self, client_id):
-            used.append(client_id)
 
-        def connect(self):
-            pass
+def test_unreadable_privacy_toggle_falls_back_to_off(tmp_path):
+    path = write(tmp_path, 'CLIENT_ID = "1"\nCOVER_ART_UPLOAD = Flase\n')
+    vals = read_config_values(path)
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is True  # absent, not damaged
+    assert vals.unreadable == ("COVER_ART_UPLOAD",)
 
-        def clear(self, pid=None):
-            pass
 
-        def update(self, **kw):
-            pass
+def test_config_is_never_executed(tmp_path):
+    marker = tmp_path / "ran"
+    path = write(tmp_path, f'open({str(marker)!r}, "w").close()\nCLIENT_ID = "7"\n')
+    vals = read_config_values(path)
+    assert not marker.exists()
+    assert vals["CLIENT_ID"] == "7"
 
-        def close(self):
-            pass
 
-    monkeypatch.setitem(sys.modules, "pypresence", types.SimpleNamespace(Presence=Presence))
-    monkeypatch.setattr(main.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(main, "_msgbox", lambda *a, **kw: pytest.fail("error dialog shown"))
-    monkeypatch.setattr(sys, "argv", ["EternalRichPresence", "--clear"])
-    assert main.main() == 0
-    assert used == [EMBEDDED_CLIENT_ID]
-    assert SECRET not in log_text()
+def test_undecodable_file_counts_as_unreadable(tmp_path):
+    path = str(tmp_path / "config.py")
+    with open(path, "wb") as f:
+        f.write(b"\xff\xfe\x00garbage")
+    vals = read_config_values(path)
+    assert vals.recovered is True
+    assert set(vals.unreadable) == set(_CONFIG_DEFAULTS)
+    assert vals["COVER_ART_UPLOAD"] is False and vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False

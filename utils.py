@@ -6,9 +6,12 @@
 # Free Software Foundation, either version 3 of the License, or (at your
 # option) any later version. See <https://www.gnu.org/licenses/> for details.
 
+import ast
+import contextlib
 import json
 import os
 import re
+import shutil
 import sys
 import urllib.error
 import urllib.parse
@@ -84,24 +87,117 @@ def render_config(
     )
 
 
-def read_config_values(path: str | None = None) -> dict:
-    """Tolerantly read config.py, returning defaults for anything missing or
-    broken. Used to preserve settings (e.g. the privacy toggles) across
-    rewrites and to prefill the setup GUI."""
-    values = dict(_CONFIG_DEFAULTS)
-    path = path or config_path()
+class ConfigValues(dict):
+    """What read_config_values() returns: a plain dict of every setting, plus
+    how reading config.py went.
+
+    ``recovered`` is True when config.py exists but did not load cleanly (a
+    syntax error, a value that is not a literal, or an undecodable file); the
+    dict then holds every setting that could be read and defaults for the
+    rest. ``unreadable`` names the settings present in the file whose values
+    could not be read (all of them if the file itself could not be read).
+    ``error`` is a short, secret-free reason (an exception type name).
+    """
+
+    recovered: bool = False
+    unreadable: tuple = ()
+    error: str = ""
+
+
+# A damaged privacy toggle must not silently turn the feature back on.
+_PRIVACY_SAFE = {"AUTO_ACCEPT_JOIN_REQUESTS": False, "COVER_ART_UPLOAD": False}
+_ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+def _config_statements(text: str) -> tuple[list, bool]:
+    """Top-level statements of config.py and whether it parsed as a whole.
+
+    On a syntax error each single-line statement is parsed on its own, so
+    one broken line does not cost every other setting.
+    """
+    try:
+        return ast.parse(text).body, True
+    except (SyntaxError, ValueError):
+        pass
+    statements = []
+    for line in text.splitlines():
+        if _ASSIGNMENT.match(line):
+            try:
+                statements.extend(ast.parse(line).body)
+            except (SyntaxError, ValueError):
+                pass
+    return statements, False
+
+
+def _load_config(path: str) -> ConfigValues:
+    """Read config.py by parsing it, never executing it, and never letting
+    its text (which holds secrets) into an exception message or log."""
+    values = ConfigValues(_CONFIG_DEFAULTS)
     if not os.path.isfile(path):
         return values
-    ns: dict = {}
     try:
         with open(path, encoding="utf-8") as f:
-            exec(compile(f.read(), path, "exec"), ns)
-    except Exception as e:
-        log.warning("config.py could not be read (%s); using defaults", e)
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        values.update(_PRIVACY_SAFE)
+        values.recovered = True
+        values.unreadable = tuple(_CONFIG_DEFAULTS)
+        values.error = type(e).__name__
         return values
-    for key, default in _CONFIG_DEFAULTS.items():
-        if key in ns and ns[key] is not None:
-            values[key] = bool(ns[key]) if isinstance(default, bool) else str(ns[key])
+
+    statements, parsed_whole = _config_statements(text)
+    status: dict = {}  # key -> True (read) / False (unreadable); last one wins
+    for node in statements:
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in _CONFIG_DEFAULTS
+        ):
+            continue
+        key = node.targets[0].id
+        try:
+            value = ast.literal_eval(node.value)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            status[key] = False
+            continue
+        status[key] = True
+        if value is not None:
+            default = _CONFIG_DEFAULTS[key]
+            values[key] = bool(value) if isinstance(default, bool) else str(value)
+    if not parsed_whole:
+        # Keys on lines that would not parse at all.
+        for line in text.splitlines():
+            m = _ASSIGNMENT.match(line)
+            if m and m.group(1) in _CONFIG_DEFAULTS and m.group(1) not in status:
+                status[m.group(1)] = False
+
+    unreadable = tuple(k for k in _CONFIG_DEFAULTS if status.get(k) is False)
+    for key in unreadable:
+        if key in _PRIVACY_SAFE:
+            values[key] = _PRIVACY_SAFE[key]
+    if unreadable or not parsed_whole:
+        values.recovered = True
+        values.unreadable = unreadable
+        values.error = "SyntaxError" if not parsed_whole else "non-literal value"
+    return values
+
+
+def read_config_values(path: str | None = None) -> dict:
+    """Tolerantly read config.py, returning defaults for anything missing.
+
+    Used to preserve settings (e.g. the privacy toggles) across rewrites and
+    to prefill the setup GUI. Returns a ConfigValues dict; check its
+    ``recovered``/``unreadable`` attributes to tell a damaged file from a
+    clean one. A damaged privacy toggle reads as off.
+    """
+    values = _load_config(path or config_path())
+    if values.recovered:
+        log.warning(
+            "config.py did not load cleanly (%s); recovered the readable settings. Unreadable: %s",
+            values.error,
+            ", ".join(values.unreadable) or "none",
+        )
     return values
 
 
@@ -109,7 +205,9 @@ def update_config_values(path: str | None = None, **changes) -> str:
     """Rewrite config.py with ``changes`` applied on top of current values.
 
     Backs the tray quick-toggles: everything not being changed round-trips
-    through read_config_values, so no key is ever silently dropped."""
+    through read_config_values, so no key is ever silently dropped; on a
+    damaged file the recovered values carry over and the original is backed
+    up first (see write_config_file)."""
     values = read_config_values(path)
     for key, val in changes.items():
         if key not in _CONFIG_DEFAULTS:
@@ -127,15 +225,38 @@ def update_config_values(path: str | None = None, **changes) -> str:
     return write_config_file(content, path)
 
 
+def _backup_config(path: str) -> str:
+    """Copy config.py to the first free config.py[.N].bak (``*.bak`` is
+    gitignored; an earlier backup is never overwritten)."""
+    candidates = [f"{path}.bak"] + [f"{path}.{n}.bak" for n in range(1, 100)]
+    target = next((c for c in candidates if not os.path.exists(c)), candidates[0])
+    shutil.copy2(path, target)
+    return target
+
+
 def write_config_file(content: str, path: str | None = None) -> str:
     """Atomically write config.py (temp file + rename), returning its path.
 
-    A crash mid-write must never leave a truncated config.py behind."""
+    A crash mid-write must never leave a truncated config.py behind, and a
+    config.py that does not load cleanly is never replaced silently: it is
+    copied to config.py.bak (or config.py.N.bak) first."""
     path = path or config_path()
+    if os.path.isfile(path) and _load_config(path).recovered:
+        backup = _backup_config(path)
+        log.warning(
+            "config.py did not load cleanly; kept the original as %s before rewriting it",
+            os.path.basename(backup),
+        )
     tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, path)
+    except BaseException:
+        # The temp file holds secrets too; don't leave it behind.
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+        raise
     return path
 
 

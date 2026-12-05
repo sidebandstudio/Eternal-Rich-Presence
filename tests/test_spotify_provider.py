@@ -118,6 +118,7 @@ def fake_spotipy(monkeypatch, tmp_path):
     class FakeOAuth:
         def __init__(self, **kw):
             self.cache_handler = kw["cache_handler"]
+            state["oauth_kw"] = kw
 
         def validate_token(self, tok):
             return state["validate"](tok)
@@ -132,6 +133,7 @@ def fake_spotipy(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "spotipy.oauth2", oauth2)
     monkeypatch.setitem(sys.modules, "spotipy.cache_handler", cache_handler)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(spotify_mod, "_api_session", lambda: "no-sleep-session")
     monkeypatch.setattr(
         SpotifyProvider, "_interactive_auth", lambda self, auth: state["auth_runs"].append(auth)
     )
@@ -139,11 +141,11 @@ def fake_spotipy(monkeypatch, tmp_path):
     return state
 
 
-def make_provider(fake_spotipy, token=True):
+def make_provider(fake_spotipy, token=True, **kw):
     if token:
         fake_spotipy["token_file"].parent.mkdir(parents=True, exist_ok=True)
         fake_spotipy["token_file"].write_text("{}")
-    p = SpotifyProvider("id", "secret")
+    p = SpotifyProvider("id", "secret", **kw)
     if p._auth_thread is not None:
         p._auth_thread.join(2)
     return p
@@ -153,9 +155,11 @@ def test_valid_cached_token_comes_online_without_sign_in(fake_spotipy):
     p = make_provider(fake_spotipy)
     assert p._sp is not None and p.last_error is None
     assert fake_spotipy["auth_runs"] == []
-    # 429 is not retried inside the call: urllib3 would sleep Retry-After.
-    assert 429 not in fake_spotipy["clients"][0]["status_forcelist"]
-    assert 503 not in fake_spotipy["clients"][0]["status_forcelist"]
+    client_kw = fake_spotipy["clients"][0]
+    assert client_kw["requests_session"] == "no-sleep-session"
+    assert client_kw["requests_timeout"] == spotify_mod._REQUEST_TIMEOUT
+    # Token refreshes are bounded too (spotipy's default is no timeout).
+    assert fake_spotipy["oauth_kw"]["requests_timeout"] == spotify_mod._REQUEST_TIMEOUT
 
 
 def test_offline_at_boot_keeps_the_token_and_opens_no_browser(fake_spotipy):
@@ -238,3 +242,142 @@ def test_listen_along_on_expired_sign_in_reports_setup_needed(fake_spotipy):
     p._sp = ExpiredSearch()
     assert p.search_and_play("Song", "Band") is False
     assert p.last_error == "init_failed"
+
+
+def test_api_calls_never_start_an_interactive_sign_in(fake_spotipy):
+    p = make_provider(fake_spotipy)
+    token_auth = spotify_mod._CachedTokenAuth(p._auth)
+    assert token_auth.get_access_token(as_dict=True) == {"access_token": "t"}
+    fake_spotipy["token_file"].unlink()  # cache lost after startup
+    with pytest.raises(spotify_mod._SignInRequired):
+        token_auth.get_access_token(as_dict=False)
+
+
+def test_cache_loss_mid_session_routes_sign_in_to_the_worker(fake_spotipy):
+    p = make_provider(fake_spotipy)
+    p._sp = FakeSp(spotify_mod._SignInRequired("no token"))
+    assert p.get_now_playing() is None
+    assert p._sp is None and p.last_error == "auth_pending"
+    assert len(fake_spotipy["auth_runs"]) == 1
+
+
+# --- non-interactive mode (a short-lived Listen Along process) ---------------
+
+
+def test_non_interactive_without_token_never_signs_in(fake_spotipy):
+    p = make_provider(fake_spotipy, token=False, interactive=False)
+    assert p._sp is None and p.last_error == "init_failed"
+    assert p._auth_thread is None and fake_spotipy["auth_runs"] == []
+    assert p.search_and_play("Song", "Band") is False
+    assert p.last_error == "init_failed"
+
+
+def test_non_interactive_expired_token_reports_not_signed_in(fake_spotipy):
+    p = make_provider(fake_spotipy, interactive=False)
+
+    class ExpiredSearch:
+        def search(self, **kw):
+            raise ApiError(error="invalid_grant")
+
+    p._sp = ExpiredSearch()
+    assert p.search_and_play("Song", "Band") is False
+    assert p.last_error == "init_failed"
+    assert fake_spotipy["auth_runs"] == []
+
+
+# --- real transport / OAuth (skipped unless spotipy is installed) ------------
+
+
+def _serve(status, hits):
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(1)
+            self.send_response(status)
+            self.send_header("Retry-After", "600")
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": {"status": %d, "message": "slow down"}}' % status)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_retry_after_is_not_slept_in_the_transport(status):
+    import threading
+
+    spotipy = pytest.importorskip("spotipy")
+    hits = []
+    server = _serve(status, hits)
+    try:
+        sp = spotipy.Spotify(
+            auth="token", requests_session=spotify_mod._api_session(), requests_timeout=5
+        )
+        sp.prefix = f"http://127.0.0.1:{server.server_address[1]}/v1/"
+        errors = []
+
+        def call():
+            try:
+                sp.current_playback()
+            except Exception as e:
+                errors.append(e)
+
+        t = threading.Thread(target=call, daemon=True)
+        t.start()
+        t.join(5)
+        # Before the fix urllib3 slept the full 600 s here and retried.
+        assert not t.is_alive()
+        assert len(hits) == 1
+        assert getattr(errors[0], "http_status", None) == status
+        assert spotify_mod._retry_after_seconds(errors[0].headers) == 600
+    finally:
+        server.shutdown()
+
+
+def test_real_spotipy_cache_loss_does_not_block_the_poll(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time as _time
+
+    pytest.importorskip("spotipy")
+    import webbrowser
+
+    monkeypatch.setattr(webbrowser, "open", lambda *a, **k: True)  # never a real tab
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    runs = []
+    monkeypatch.setattr(SpotifyProvider, "_interactive_auth", lambda self, a: runs.append(a))
+    cache = tmp_path / spotify_mod.APP_NAME / ".spotify_token_cache"
+    cache.parent.mkdir(parents=True)
+    cache.write_text(
+        json.dumps(
+            {
+                "access_token": "a",
+                "refresh_token": "r",
+                "token_type": "Bearer",
+                "expires_at": int(_time.time()) + 3600,
+                "scope": SpotifyProvider.SCOPES,
+            }
+        )
+    )
+    p = SpotifyProvider("id", "secret")
+    assert p._sp is not None and runs == []
+    cache.unlink()  # token cache lost after startup
+
+    result = []
+    t = threading.Thread(target=lambda: result.append(p.get_now_playing()), daemon=True)
+    t.start()
+    t.join(5)
+    # Before the fix spotipy ran its browser flow and waited for the
+    # callback on this (poll) thread.
+    assert not t.is_alive()
+    assert result == [None]
+    if p._auth_thread is not None:
+        p._auth_thread.join(2)
+    assert len(runs) == 1 and p.last_error == "auth_pending"

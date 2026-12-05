@@ -38,6 +38,13 @@ _OP_CLOSE = 2
 _OP_PING = 3
 _OP_PONG = 4
 
+# Once a frame header has arrived, its body must follow within this long.
+_FRAME_BODY_TIMEOUT = 5.0
+# Pipe polling cadence: join latency is human-scale, and 0.15 s keeps idle
+# wakeups modest (the old 50 ms cadence woke this thread ~20x/sec).
+_POLL_INTERVAL = 0.15
+_THREAD_TERMINATE = 0x0001  # access right CancelSynchronousIo requires
+
 if os.name == "nt":
     from ctypes import wintypes as _wt
 
@@ -91,6 +98,12 @@ if os.name == "nt":
     _WaitNamedPipeW.restype = _wt.BOOL
     _WaitNamedPipeW.argtypes = [_wt.LPCWSTR, _wt.DWORD]
     _GetLastError = _kernel32.GetLastError
+    _OpenThread = _kernel32.OpenThread
+    _OpenThread.restype = _wt.HANDLE
+    _OpenThread.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
+    _CancelSynchronousIo = _kernel32.CancelSynchronousIo
+    _CancelSynchronousIo.restype = _wt.BOOL
+    _CancelSynchronousIo.argtypes = [_wt.HANDLE]
     _INVALID_HANDLE = _wt.HANDLE(-1).value
 else:
     # Non-Windows: keep the module importable so the pure framing/dispatch
@@ -98,6 +111,7 @@ else:
     _kernel32 = None
     _CreateFileW = _ReadFile = _WriteFile = _CloseHandle = _PeekNamedPipe = None
     _WaitNamedPipeW = _GetLastError = None
+    _OpenThread = _CancelSynchronousIo = None
     _INVALID_HANDLE = -1
 
 
@@ -140,19 +154,56 @@ class _PipeBroken(Exception):
     """Raised when the Discord IPC pipe is no longer readable."""
 
 
-def _read_exact(handle: int, n: int) -> bytes:
-    """Read exactly ``n`` bytes from the pipe, looping over partial reads.
+def _sleep(stop: threading.Event | None, seconds: float) -> None:
+    if stop is not None:
+        stop.wait(seconds)
+    else:
+        time.sleep(seconds)
 
-    A synchronous ReadFile on a byte-mode pipe may return fewer bytes than
-    requested, so a single read can't be assumed to deliver a whole frame.
-    Raises ``_PipeBroken`` on read failure or EOF (a 0-byte read).
+
+def _wait_for_bytes(handle: int, n: int, deadline: float, stop=None) -> int:
+    """Poll until at least ``n`` bytes are buffered, returning how many are.
+
+    Returns 0 if the deadline passes or ``stop`` is set first. Never calls
+    ReadFile: a synchronous read with nothing buffered blocks until Discord
+    writes, and nothing on this thread could then interrupt it.
     """
+    peek_failures = 0
+    while time.monotonic() < deadline and not (stop is not None and stop.is_set()):
+        avail = ctypes.wintypes.DWORD(0)
+        ok = _PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+        if not ok:
+            peek_failures += 1
+            if peek_failures > 3:
+                raise _PipeBroken("PeekNamedPipe failed repeatedly")
+            _sleep(stop, 0.1)
+            continue
+        peek_failures = 0
+        if avail.value >= n:
+            return avail.value
+        _sleep(stop, _POLL_INTERVAL)
+    return 0
+
+
+def _read_exact(handle: int, n: int, deadline: float | None = None, stop=None) -> bytes:
+    """Read exactly ``n`` bytes, reading only what is already buffered.
+
+    A frame can arrive in pieces, so this loops; each ReadFile asks for no
+    more than PeekNamedPipe reported, so it returns at once. Raises
+    ``_PipeBroken`` on failure, EOF, the deadline, or ``stop``.
+    """
+    if deadline is None:
+        deadline = time.monotonic() + _FRAME_BODY_TIMEOUT
     chunks = bytearray()
     remaining = n
     while remaining > 0:
-        buf = ctypes.create_string_buffer(remaining)
+        avail = _wait_for_bytes(handle, 1, deadline, stop)
+        if not avail:
+            raise _PipeBroken("Incomplete frame: stopped or timed out mid-frame")
+        want = min(avail, remaining)
+        buf = ctypes.create_string_buffer(want)
         read_n = ctypes.wintypes.DWORD(0)
-        if not _ReadFile(handle, buf, remaining, ctypes.byref(read_n), None):
+        if not _ReadFile(handle, buf, want, ctypes.byref(read_n), None):
             raise _PipeBroken("ReadFile failed")
         got = read_n.value
         if got == 0:
@@ -162,51 +213,30 @@ def _read_exact(handle: int, n: int) -> bytes:
     return bytes(chunks)
 
 
-def _wait_for_frame(handle: int, deadline: float) -> bool:
-    """Poll until a frame header is available or the deadline passes."""
-    peek_failures = 0
-    while time.monotonic() < deadline:
-        avail = ctypes.wintypes.DWORD(0)
-        ok = _PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
-        if not ok:
-            peek_failures += 1
-            if peek_failures > 3:
-                raise _PipeBroken("PeekNamedPipe failed repeatedly")
-            time.sleep(0.1)
-            continue
-        peek_failures = 0
-        if avail.value >= 8:
-            return True
-        # Join latency is human-scale; 0.15s keeps idle wakeups modest
-        # (the old 50ms cadence woke this thread ~20x/sec forever).
-        time.sleep(0.15)
-    return False
+def _read(handle: int, timeout_ms: int = 5000, stop=None) -> dict | None:
+    """Read one RPC frame, waiting up to ``timeout_ms`` for it to start.
 
-
-def _read(handle: int, timeout_ms: int = 5000) -> dict | None:
-    """Blocking read of a single RPC frame with timeout.
-
-    Returns the parsed JSON dict, ``None`` on timeout, or raises
-    ``_PipeBroken`` if the pipe has been closed by Discord. Protocol frames
-    are handled here: PING is echoed back as PONG, and CLOSE surfaces
-    Discord's close code instead of a generic handshake error.
+    Returns the parsed JSON dict, ``None`` on timeout or when ``stop`` is
+    set while idle, or raises ``_PipeBroken`` if the pipe is closed or a
+    frame stays incomplete. Protocol frames are handled here: PING is echoed
+    back as PONG, and CLOSE surfaces Discord's close code.
     """
     deadline = time.monotonic() + timeout_ms / 1000.0
     while True:
-        if not _wait_for_frame(handle, deadline):
+        if not _wait_for_bytes(handle, 8, deadline, stop):
             return None
 
-        op, length = struct.unpack("<II", _read_exact(handle, 8))
+        op, length = struct.unpack("<II", _read_exact(handle, 8, stop=stop))
         if length > 1024 * 1024:
             raise _PipeBroken(f"Implausible frame length: {length}")
 
         payload: dict = {}
         if length:
-            body = _read_exact(handle, length)
+            body = _read_exact(handle, length, time.monotonic() + _FRAME_BODY_TIMEOUT, stop)
             try:
                 payload = json.loads(body.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                log.warning("Invalid RPC frame JSON: %s", e)
+                log.warning("Invalid RPC frame JSON: %s", type(e).__name__)
                 raise _PipeBroken("Invalid JSON in RPC frame") from e
             if not isinstance(payload, dict):
                 raise _PipeBroken(f"RPC frame is not a JSON object: {type(payload).__name__}")
@@ -215,8 +245,24 @@ def _read(handle: int, timeout_ms: int = 5000) -> dict | None:
             _write(handle, _OP_PONG, payload)
             continue
         if op == _OP_CLOSE:
-            raise _PipeBroken(f"Discord closed the connection: {payload}")
+            raise _PipeBroken(
+                f"Discord closed the connection: {payload.get('code')} {payload.get('message')}"
+            )
         return payload
+
+
+def _cancel_thread_io(native_id: int | None) -> None:
+    """Cancel a synchronous call (a WriteFile into a full pipe) the worker
+    thread is stuck in, so it can unwind and close its own handle."""
+    if native_id is None or _OpenThread is None:
+        return
+    thread = _OpenThread(_THREAD_TERMINATE, False, native_id)
+    if not _is_valid_handle(thread):
+        return
+    try:
+        _CancelSynchronousIo(thread)
+    finally:
+        _CloseHandle(thread)
 
 
 class DiscordEventListener:
@@ -226,11 +272,11 @@ class DiscordEventListener:
         self._client_id = client_id
         self._on_join = on_join
         self._auto_accept = auto_accept
+        # Owned by the worker thread: only it opens and closes the handle
+        # while it runs, so no call can use a value Windows already reused.
         self._handle: int | None = None
-        # Serializes handle teardown between stop() (tray/main thread) and the
-        # worker's finally block — an unsynchronized double CloseHandle could
-        # close an unrelated handle if Windows reused the value in between.
         self._handle_lock = threading.Lock()
+        self._worker_tid: int | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -245,17 +291,20 @@ class DiscordEventListener:
         self._thread.start()
 
     def stop(self):
+        """Stop the worker; it notices within one poll interval (reads never
+        block) and closes its own handle on the way out."""
         self._stop.set()
-        # The worker notices the flag within one 2s read timeout and closes
-        # its own handle. Closing it from here while the worker may still be
-        # mid-call risked a ReadFile/WriteFile on a handle value Windows had
-        # already reused; only force-close if the worker is stuck.
-        if self._thread is not None:
-            self._thread.join(timeout=3)
-            if self._thread.is_alive():
-                self._close_handle()
-        else:
-            self._close_handle()
+        if self._thread is None:
+            self._close_handle()  # never started: nobody else owns it
+            return
+        self._thread.join(timeout=2)
+        if self._thread.is_alive():
+            # Stuck in a synchronous WriteFile: cancel that call instead of
+            # closing the handle under it.
+            _cancel_thread_io(self._worker_tid)
+            self._thread.join(timeout=2)
+        if self._thread.is_alive():
+            log.warning("Discord event listener did not stop in time")
 
     def set_auto_accept(self, enabled: bool):
         """Live-apply the AUTO_ACCEPT_JOIN_REQUESTS privacy toggle."""
@@ -272,6 +321,7 @@ class DiscordEventListener:
                 log.debug("CloseHandle: %s", e)
 
     def _run(self):
+        self._worker_tid = threading.get_native_id()
         while not self._stop.is_set():
             try:
                 self._handle = _open_pipe()
@@ -284,7 +334,7 @@ class DiscordEventListener:
                 self._subscribe()
                 self._event_loop()
             except Exception as e:
-                log.warning("Event listener error (will retry): %s", e, exc_info=True)
+                log.warning("Event listener error (will retry): %s", e)
             finally:
                 self._close_handle()
             if not self._stop.is_set():
@@ -292,11 +342,11 @@ class DiscordEventListener:
 
     def _handshake(self):
         _write(self._handle, 0, {"v": 1, "client_id": self._client_id})
-        resp = _read(self._handle, timeout_ms=5000)
+        resp = _read(self._handle, timeout_ms=5000, stop=self._stop)
         if resp is None:
             raise ConnectionError("Handshake timeout")
         if resp.get("evt") != "READY":
-            raise ConnectionError(f"Unexpected handshake response: {resp}")
+            raise ConnectionError(f"Unexpected handshake response: {resp.get('evt')!r}")
         log.debug("Event listener handshake OK")
 
     def _subscribe(self):
@@ -314,11 +364,15 @@ class DiscordEventListener:
             # Discord may interleave DISPATCH frames (real events) before the
             # subscribe ack; treat them as events instead of a fatal mismatch.
             for _ in range(5):
-                resp = _read(self._handle, timeout_ms=3000)
+                resp = _read(self._handle, timeout_ms=3000, stop=self._stop)
                 if resp is None:
                     raise ConnectionError(f"Timed out subscribing to {event_name}")
                 if resp.get("evt") == "ERROR":
-                    raise ConnectionError(f"Discord rejected {event_name} subscription: {resp}")
+                    err = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+                    raise ConnectionError(
+                        f"Discord rejected {event_name} subscription: "
+                        f"{err.get('code')} {err.get('message')}"
+                    )
                 if resp.get("cmd") == "DISPATCH":
                     self._handle_event(resp)
                     continue
@@ -332,7 +386,7 @@ class DiscordEventListener:
     def _event_loop(self):
         while not self._stop.is_set():
             try:
-                data = _read(self._handle, timeout_ms=2000)
+                data = _read(self._handle, timeout_ms=2000, stop=self._stop)
             except _PipeBroken as e:
                 log.debug("Event pipe broken, will reconnect: %s", e)
                 return
@@ -351,12 +405,16 @@ class DiscordEventListener:
             secret = body.get("secret")
             if not isinstance(secret, str):
                 secret = ""
-            log.info("ACTIVITY_JOIN received: %s", secret)
-            if secret:
-                try:
-                    self._on_join(secret)
-                except Exception as e:
-                    log.error("Join handler error: %s", e)
+            # The secret names the host's track: it goes to the callback,
+            # never into the log file.
+            if not secret:
+                log.info("ACTIVITY_JOIN received without a secret; ignored")
+                return
+            try:
+                self._on_join(secret)
+                log.info("ACTIVITY_JOIN received; dispatched to Listen Along")
+            except Exception as e:
+                log.error("ACTIVITY_JOIN received; join handler failed (%s)", type(e).__name__)
 
         elif evt == "ACTIVITY_JOIN_REQUEST":
             user = body.get("user")
