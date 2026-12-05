@@ -366,9 +366,14 @@ def test_watchdog_fires_at_the_deadline_and_not_before(fake_timer, monkeypatch):
             assert b.recv(64) == b"still usable"
             now[0] = 1001.0
             assert guard.remaining() == 0  # due exactly at the deadline
-            b.settimeout(1.0)  # the probe's bound, from the moment of firing
+            # The probe's one-second bound starts before the timer fires, so
+            # a slow callback and a deferred abort both use it up.
+            started = time.perf_counter()
             timer.fire()
             assert guard.expired
+            left = 1.0 - (time.perf_counter() - started)
+            assert left > 0, "the watchdog's callback took over a second"
+            b.settimeout(left)
             # The peer sees the connection end at once: EOF from the
             # shutdown, or a reset where the abort also closes (Windows).
             try:

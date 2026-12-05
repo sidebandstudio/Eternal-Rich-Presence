@@ -73,16 +73,25 @@ def _tray_menu():
     return tree
 
 
+def _is_button(func) -> bool:
+    """A call of the Button constructor: Button(...), tk.Button(...) or
+    ttk.Button(...), and nothing else whose name merely ends in Button."""
+    if isinstance(func, ast.Name):
+        return func.id == "Button"
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == "Button"
+        and isinstance(func.value, ast.Name)
+        and func.value.id in ("tk", "ttk")
+    )
+
+
 def _ui_buttons():
-    """The text of every button in the setup window: text= of a *Button(...)
-    call (tk.Button, ttk.Button), not of labels or other widgets."""
+    """The text of every button in the setup window: text= of a Button
+    constructor call, not of labels or other widgets."""
     texts = set()
     for node in ast.walk(ast.parse(_read("setup_gui.py"))):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-        if not name.endswith("Button"):
+        if not (isinstance(node, ast.Call) and _is_button(node.func)):
             continue
         for kw in node.keywords:
             if kw.arg == "text" and isinstance(kw.value, ast.Constant):
@@ -91,7 +100,8 @@ def _ui_buttons():
 
 
 def _check_path(path, tree, where):
-    parent, _, child = path.partition(" > ")
+    """Both labels of "X > Y" exactly as main.py has them (case included)."""
+    parent, _, child = (part.strip() for part in path.partition(" > "))
     assert parent in tree and parent, f"{where}: no tray submenu {parent!r} ({path})"
     assert child in tree[parent], f"{where}: {parent} has no item {child!r}"
 
@@ -109,8 +119,10 @@ def test_menu_paths_name_real_items_under_their_parent():
     for path in re.findall(r"\*\*([^*>]+ > [^*]+)\*\*", _read("README.md")):
         if path not in _OTHER_PROGRAM_PATHS:
             _check_path(path, tree, "README")
-    item = r"[A-Z][\w&-]*(?: [A-Z&][\w&-]*)*"
-    for path in re.findall(rf"tray > ({item} > {item})", _read("CHANGELOG.md")):
+    # Any "tray > X > Y", whatever the case of its words; Y runs to the
+    # closing bracket or punctuation, and line wraps are joined first.
+    changelog = " ".join(_read("CHANGELOG.md").split())
+    for path in re.findall(r"(?i:\btray) > ([^>()]+? > [^)>.,;:]+)", changelog):
         _check_path(path, tree, "CHANGELOG")
 
 
