@@ -110,8 +110,7 @@ class ConfigValues(dict):
 
 # A damaged privacy toggle must not silently turn the feature back on.
 _PRIVACY_SAFE = {"AUTO_ACCEPT_JOIN_REQUESTS": False, "COVER_ART_UPLOAD": False}
-# Something that looks like an assignment at the start of a line.
-_ASSIGNMENT = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?!=)", re.MULTILINE)
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _split_statements(text: str) -> list:
@@ -169,9 +168,9 @@ def _config_statements(text: str) -> tuple[list, bool]:
     parsed as a whole.
 
     On a syntax error only unambiguous statements are recovered: each
-    logical statement that parses on its own. A key assigned anywhere in
-    one that does not (or in text an unterminated string or bracket
-    swallowed) is reported as a bare name: its value is in doubt.
+    logical statement that parses on its own. A key named anywhere in one
+    that does not (or in text an unterminated string or bracket swallowed)
+    is reported as a bare name: its value is in doubt.
     """
     try:
         return _parse(text), True
@@ -185,7 +184,7 @@ def _config_statements(text: str) -> tuple[list, bool]:
                 continue
             except _PARSE_ERRORS:
                 pass
-        statements.extend(m.group(1) for m in _ASSIGNMENT.finditer(chunk))
+        statements.extend(m[0] for m in _IDENTIFIER.finditer(chunk) if m[0] in _CONFIG_DEFAULTS)
     return statements, False
 
 
@@ -199,9 +198,51 @@ def _parse(text: str) -> list:
         return ast.parse(text).body
 
 
+def _bound_keys(node) -> set:
+    """Settings that ``node``, at any depth, assigns, binds or deletes."""
+    names = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
+            names.add(sub.id)
+        elif isinstance(sub, ast.alias):
+            names.add((sub.asname or sub.name).split(".")[0])
+        elif isinstance(sub, ast.MatchMapping):
+            names.add(sub.rest)
+        elif isinstance(
+            sub,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.ExceptHandler,
+                ast.MatchAs,
+                ast.MatchStar,
+            ),
+        ):
+            names.add(sub.name)
+    return names & set(_CONFIG_DEFAULTS)
+
+
+def _plain_assignment(node):
+    """(target names, value) for ``A = literal``, ``A = B = literal`` and
+    ``A: T = literal`` at the top level; None for any other statement."""
+    if isinstance(node, ast.Assign) and all(isinstance(t, ast.Name) for t in node.targets):
+        return [t.id for t in node.targets], node.value
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        # Without a value (``A: bool``) nothing is assigned at run time.
+        return ([node.target.id], node.value) if node.value is not None else ([], None)
+    return None
+
+
 def _load_config(path: str) -> ConfigValues:
     """Read config.py by parsing it, never executing it, and never letting
-    its text (which holds secrets) into an exception message or log."""
+    its text (which holds secrets) into an exception message or log.
+
+    The last plain top-level assignment to a setting wins. Any other
+    assignment to it (augmented, unpacking, a non-literal value, inside a
+    compound statement, or in damaged text) makes it unreadable; an
+    unreadable privacy setting reads as off, as does any privacy setting
+    not read as a bool from a damaged file."""
     values = ConfigValues(_CONFIG_DEFAULTS)
     if not os.path.isfile(path):
         return values
@@ -216,48 +257,60 @@ def _load_config(path: str) -> ConfigValues:
         return values
 
     statements, parsed_whole = _config_statements(text)
-    status: dict = {}  # key -> True (read) / False (unreadable); last one wins
-    wrong_type = False
+    understood: dict = {}  # key -> value of its last plain assignment
+    doubtful: set = set()
+    reasons: set = set()
     for node in statements:
-        if isinstance(node, str):  # a key whose value is in doubt
-            if node in _CONFIG_DEFAULTS:
-                status[node] = False
+        if isinstance(node, str):  # named in text that did not parse
+            doubtful.add(node)
             continue
-        if not (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id in _CONFIG_DEFAULTS
-        ):
+        plain = _plain_assignment(node)
+        if plain is None:
+            keys = _bound_keys(node)
+            doubtful |= keys
+            if keys:
+                reasons.add("unsupported assignment")
             continue
-        key = node.targets[0].id
+        targets, value_node = plain
+        if value_node is not None:
+            nested = _bound_keys(value_node)  # e.g. a walrus in the value
+            doubtful |= nested
+            if nested:
+                reasons.add("unsupported assignment")
+        keys = [t for t in targets if t in _CONFIG_DEFAULTS]
+        if not keys:
+            continue
         try:
-            value = ast.literal_eval(node.value)
+            value = ast.literal_eval(value_node)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-            status[key] = False
+            doubtful.update(keys)
+            reasons.add("non-literal value")
             continue
-        if key in _PRIVACY_SAFE and not isinstance(value, bool):
-            # "False", None, 0: not a real bool, so not a choice to honour.
-            status[key] = False
-            wrong_type = True
-            continue
-        status[key] = True
+        for key in keys:
+            if key in _PRIVACY_SAFE and not isinstance(value, bool):
+                # "False", None, 0: not a real bool, so not a choice to honour.
+                doubtful.add(key)
+                reasons.add("invalid value")
+            else:
+                understood[key] = value
+
+    for key, value in understood.items():
         if value is not None:
             default = _CONFIG_DEFAULTS[key]
             values[key] = value if isinstance(default, bool) else str(value)
-
-    unreadable = tuple(k for k in _CONFIG_DEFAULTS if status.get(k) is False)
+    unreadable = tuple(k for k in _CONFIG_DEFAULTS if k in doubtful)
     if unreadable or not parsed_whole:
-        # Damaged: a privacy setting is on only if it was read as True.
+        # Damaged: a privacy setting is on only if every assignment to it
+        # was understood and the last one is True.
         for key, safe in _PRIVACY_SAFE.items():
-            if status.get(key) is not True:
+            if key in doubtful or key not in understood:
                 values[key] = safe
         values.recovered = True
         values.unreadable = unreadable
         if not parsed_whole:
             values.error = "SyntaxError"
         else:
-            values.error = "invalid value" if wrong_type else "non-literal value"
+            values.error = ", ".join(sorted(reasons))
     return values
 
 

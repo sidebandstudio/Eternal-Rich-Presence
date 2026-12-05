@@ -14,6 +14,8 @@ import logging
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils import (  # noqa: E402
@@ -249,3 +251,88 @@ def test_backups_have_no_slot_limit_and_are_never_overwritten(tmp_path):
     for name in names:
         assert (tmp_path / name).read_text(encoding="utf-8") == f"older backup {name}"
     assert (tmp_path / "config.py.100.bak").read_text(encoding="utf-8") == DAMAGED
+
+
+# --- final review, item 1: valid opt-outs in other assignment forms ------------
+
+
+def test_annotated_and_chained_opt_outs_are_honoured(tmp_path):
+    path = write(
+        tmp_path,
+        'CLIENT_ID: str = "1"\n'
+        "COVER_ART_UPLOAD: bool = False\n"
+        "AUTO_ACCEPT_JOIN_REQUESTS = True\n"
+        "AUTO_ACCEPT_JOIN_REQUESTS = SOMETHING_ELSE = False\n",
+    )
+    vals = read_config_values(path)
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False
+    assert vals["CLIENT_ID"] == "1"
+    assert vals.recovered is False and vals.unreadable == ()
+
+
+def test_chained_assignment_sets_every_named_setting(tmp_path):
+    path = write(tmp_path, "COVER_ART_UPLOAD = AUTO_ACCEPT_JOIN_REQUESTS = False\n")
+    vals = read_config_values(path)
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is False
+    assert vals.recovered is False
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "COVER_ART_UPLOAD += 1",
+        "COVER_ART_UPLOAD, X = True, 1",
+        "[COVER_ART_UPLOAD] = [True]",
+        "COVER_ART_UPLOAD = bool(1)",
+        "if True:\n    COVER_ART_UPLOAD = True",
+        "for COVER_ART_UPLOAD in (True,):\n    pass",
+        "with open(__file__) as COVER_ART_UPLOAD:\n    pass",
+        "import COVER_ART_UPLOAD",
+        "X = (COVER_ART_UPLOAD := True)",
+        "del COVER_ART_UPLOAD",
+        "COVER_ART_UPLOAD = X.y = True",
+    ],
+)
+def test_assignments_the_reader_does_not_understand_turn_privacy_off(tmp_path, statement):
+    path = write(
+        tmp_path, f"COVER_ART_UPLOAD = True\n{statement}\nAUTO_ACCEPT_JOIN_REQUESTS = True\n"
+    )
+    vals = read_config_values(path)
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals.recovered is True
+    assert vals.unreadable == ("COVER_ART_UPLOAD",)
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is True  # read cleanly, file parsed
+
+
+def test_unsupported_assignment_to_a_string_setting_is_reported(tmp_path):
+    path = write(tmp_path, 'CLIENT_ID = "1"\nCLIENT_ID += "2"\n')
+    vals = read_config_values(path)
+    assert vals.recovered is True and vals.unreadable == ("CLIENT_ID",)
+    assert vals.error == "unsupported assignment"
+
+
+def test_semicolon_line_in_damaged_text_is_not_missed(tmp_path):
+    path = write(
+        tmp_path,
+        "COVER_ART_UPLOAD = True\n"
+        "X = 1 +; COVER_ART_UPLOAD = False\n"
+        "AUTO_ACCEPT_JOIN_REQUESTS = True\n",
+    )
+    vals = read_config_values(path)
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals.unreadable == ("COVER_ART_UPLOAD",)
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is True
+
+
+def test_last_understood_assignment_on_a_semicolon_line_wins(tmp_path):
+    path = write(
+        tmp_path,
+        'CLIENT_ID = "1\nCOVER_ART_UPLOAD = True; COVER_ART_UPLOAD = False\n'
+        "AUTO_ACCEPT_JOIN_REQUESTS = False; AUTO_ACCEPT_JOIN_REQUESTS = True\n",
+    )
+    vals = read_config_values(path)
+    assert vals.recovered is True  # damaged (unterminated string)
+    assert vals["COVER_ART_UPLOAD"] is False
+    assert vals["AUTO_ACCEPT_JOIN_REQUESTS"] is True
