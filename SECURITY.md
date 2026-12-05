@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-Security fixes go into the next release. Older versions don't get patches, so update to the latest release first and check the problem is still there.
-
 | Version | Supported |
 |---|---|
-| 2.0.x | Yes |
-| Earlier, including 1.0.0-beta | No |
+| 2.0 and later, newest release only | Yes |
+| Earlier builds, including v1.0.0-beta | No |
+
+Fixes land on the `dev` branch first and ship in the next release; older releases don't get patches. Reports are checked against the current `dev` branch, so if you found the problem in an older build, please check whether `dev` still has it. A problem found only in v1.0.0-beta won't be patched in that build.
 
 ## Reporting a vulnerability
 

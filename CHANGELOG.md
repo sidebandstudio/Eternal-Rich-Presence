@@ -67,6 +67,8 @@ application id, the app keeps using it.
 - Dev > Open Config File opens `config.py` in Notepad.
 - The app checks for music less often after two minutes with nothing
   playing, to keep idle CPU use down.
+- Album art is looked up in the background, so the card appears at once
+  and its artwork follows a moment later.
 
 ### Fixed
 
@@ -78,6 +80,11 @@ application id, the app keeps using it.
   instead of waiting for the next song.
 - A Spotify rate limit could freeze the app for minutes to hours, taking
   Apple Music down with it. The app now pauses only Spotify.
+- Signing in to Spotify never holds up playback detection. The sign-in
+  runs on its own, so Apple Music and the Discord card keep updating while
+  the browser page is open.
+- A Discord that accepted the connection but never answered could freeze
+  the tray menu.
 - Spotify went silent for good once its six-month sign-in expired. The app
   now opens the sign-in page again.
 - The app no longer starts iTunes just because it is installed; it only
@@ -98,6 +105,11 @@ application id, the app keeps using it.
 - Every failed connection attempt while Discord was closed leaked Windows
   handles.
 - A malformed message from Discord dropped the Join listener.
+- A damaged `config.py`, for example after a hand edit lost a quote, no
+  longer resets every setting and then overwrites your Spotify keys. The
+  app reads each setting it still can without running the file, treats a
+  damaged privacy switch as off, and copies the damaged file to
+  `config.py.bak` before it writes a new one.
 - A `config.py` with a placeholder Client ID now opens the setup window
   instead of failing to connect.
 - A quote or backslash in a setting no longer corrupts `config.py`.
@@ -111,7 +123,11 @@ application id, the app keeps using it.
 - A crafted Listen Along link could pass extra options to the app, for
   example to remove its link handlers. A link launch now acts only as a link.
 - A broken `config.py` could put a line of it, possibly your Spotify Client
-  Secret, into the log.
+  Secret, into the log. The app no longer runs `config.py` to read it.
+- Join links and join secrets, which carry a song and a playback position,
+  are no longer written to the log.
+- Switching Upload Album Art off mid-song could still let a lookup already
+  under way send the song to Apple and put its artwork on Discord.
 - The Discord application id from `config.py` became part of a registry key
   path without being checked. It must now be a numeric Discord id.
 - Building from a checkout with a `config.py` in it froze that file, and

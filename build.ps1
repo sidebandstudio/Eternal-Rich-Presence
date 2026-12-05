@@ -152,8 +152,15 @@ Move-Item -Force "dist\$ExeName" ".\$ExeName"
 
 if ($ReleasePackage) {
     Write-Host "Preparing GitHub release package..." -ForegroundColor Cyan
-    Remove-Item -Recurse -Force $ReleaseRoot -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Path $ArtifactDir -Force | Out-Null
+    # Replace only this version's outputs; packages of other versions in
+    # release\ are kept. A file that can't be removed (open in an editor)
+    # stops the build: the staging folder must start empty.
+    foreach ($old in @($ArtifactDir, $ZipPath, $ChecksumsPath, $ReleaseBodyPath)) {
+        if (Test-Path -LiteralPath $old) {
+            Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction Stop
+        }
+    }
+    New-Item -ItemType Directory -Path $ArtifactDir -ErrorAction Stop | Out-Null
 
     Copy-Item ".\$ExeName" -Destination (Join-Path $ArtifactDir $ExeName)
 
@@ -175,10 +182,9 @@ if ($ReleasePackage) {
     )
     Set-Content -Path $QuickStartPath -Value $QuickStartBody -Encoding UTF8
 
-    if (Test-Path $ZipPath) {
-        Remove-Item -Force $ZipPath
-    }
-    Compress-Archive -Path (Join-Path $ArtifactDir "*") -DestinationPath $ZipPath -Force
+    # Named files only, so nothing else that lands in the staging folder
+    # (a config.py from a test launch, say) can end up in the zip.
+    Compress-Archive -LiteralPath (Join-Path $ArtifactDir $ExeName), $QuickStartPath -DestinationPath $ZipPath
 
     $ExeHash = Get-FileHash ".\$ExeName" -Algorithm SHA256
     $ZipHash = Get-FileHash $ZipPath -Algorithm SHA256

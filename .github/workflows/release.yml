@@ -61,6 +61,8 @@ jobs:
           name: release-notes
           path: release_notes.md
           if-no-files-found: error
+          # A rerun of the same run reuses the name; replace, don't fail.
+          overwrite: true
 
   ci:
     name: CI
