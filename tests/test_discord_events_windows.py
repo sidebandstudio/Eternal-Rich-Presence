@@ -131,19 +131,70 @@ def server_factory(monkeypatch):
         server.close()
 
 
+class CloseLog(list):
+    """Which thread closed each pipe (one entry per pipe), and every handle
+    the listener creates and closes, so a second close of any of them (or a
+    close of a handle it never made) shows up as a stray close."""
+
+    def __init__(self):
+        super().__init__()
+        self.live = set()
+        self.open_pipes = set()
+        self.pipes_opened = 0
+        self.pipe_closers = []
+        self.stray = []
+
+    def closed_once_by_worker(self):
+        return (
+            not self.stray
+            and not self.open_pipes
+            and len(self.pipe_closers) == self.pipes_opened
+            and all(name == "discord-events" for name in self.pipe_closers)
+        )
+
+
 @pytest.fixture
 def close_log(monkeypatch):
-    """Record which thread closes each pipe."""
-    calls = []
+    log = CloseLog()
     real_close = de._Pipe.close
+    real_create_file = de._CreateFileW
+    real_create_event = de._CreateEventW
+    real_close_handle = de._CloseHandle
 
     def close(self):
         if not self._closed:
-            calls.append(threading.current_thread().name)
+            log.append(threading.current_thread().name)
         real_close(self)
 
+    def create_file(*args):
+        handle = real_create_file(*args)
+        if de._is_valid_handle(handle):
+            log.live.add(handle)
+            log.open_pipes.add(handle)
+            log.pipes_opened += 1
+        return handle
+
+    def create_event(*args):
+        handle = real_create_event(*args)
+        if de._is_valid_handle(handle):
+            log.live.add(handle)
+        return handle
+
+    def close_handle(handle):
+        if handle in log.live:
+            log.live.discard(handle)
+            if handle in log.open_pipes:
+                log.open_pipes.discard(handle)
+                log.pipe_closers.append(threading.current_thread().name)
+        else:
+            log.stray.append(handle)
+        return real_close_handle(handle)
+
     monkeypatch.setattr(de._Pipe, "close", close)
-    return calls
+    monkeypatch.setattr(de, "_CreateFileW", create_file)
+    monkeypatch.setattr(de, "_CreateEventW", create_event)
+    monkeypatch.setattr(de, "_CloseHandle", close_handle)
+    return log
 
 
 def wait_until(predicate, timeout=5.0):
@@ -172,6 +223,7 @@ def test_normal_frames_dispatch_a_join_and_stop_promptly(server_factory, close_l
     assert timed_stop(listener) < 1.0
     assert not listener._thread.is_alive()
     assert close_log == ["discord-events"]
+    assert close_log.closed_once_by_worker()
 
 
 def test_header_without_body_drops_the_connection(server_factory, close_log, monkeypatch):
@@ -182,6 +234,7 @@ def test_header_without_body_drops_the_connection(server_factory, close_log, mon
     assert wait_until(lambda: len(server.received) >= 3)
     started = time.monotonic()
     assert wait_until(lambda: close_log == ["discord-events"], timeout=4.0)
+    assert close_log.closed_once_by_worker()
     assert time.monotonic() - started < 2.5  # the 1 s frame deadline, not forever
     assert timed_stop(listener) < 1.0
 
@@ -194,6 +247,7 @@ def test_stop_while_a_frame_is_incomplete(server_factory, close_log):
     time.sleep(0.3)  # the worker is waiting for the rest of the body
     assert timed_stop(listener) < 1.0
     assert close_log == ["discord-events"]
+    assert close_log.closed_once_by_worker()
 
 
 def test_write_into_a_full_pipe_times_out(server_factory, close_log, monkeypatch):
@@ -205,6 +259,7 @@ def test_write_into_a_full_pipe_times_out(server_factory, close_log, monkeypatch
     assert server.connected.wait(5)
     started = time.monotonic()
     assert wait_until(lambda: close_log == ["discord-events"], timeout=4.0)
+    assert close_log.closed_once_by_worker()
     assert time.monotonic() - started < 2.5
     assert timed_stop(listener) < 1.0
 
@@ -218,6 +273,7 @@ def test_stop_while_a_write_is_blocked(server_factory, close_log):
     assert timed_stop(listener) < 1.0
     assert not listener._thread.is_alive()
     assert close_log == ["discord-events"]
+    assert close_log.closed_once_by_worker()
 
 
 def test_stop_while_idle_between_events(server_factory, close_log):
@@ -228,6 +284,7 @@ def test_stop_while_idle_between_events(server_factory, close_log):
     time.sleep(0.3)  # idle read pending (60 s timeout)
     assert timed_stop(listener) < 1.0
     assert close_log == ["discord-events"]
+    assert close_log.closed_once_by_worker()
 
 
 def test_stop_while_no_discord_pipe_exists(monkeypatch):
@@ -260,3 +317,27 @@ def test_pipe_read_deadline_and_cancellation(server_factory):
     finally:
         de._CloseHandle(stop_event)
     assert server.connected.is_set()
+
+
+def test_restart_after_a_stop_that_outlived_its_wait(server_factory, close_log, monkeypatch):
+    """stop() gave up waiting (the worker was still finishing), so it kept
+    its stop event set; a later start() must clear it, not stop at once."""
+    first = server_factory()
+    listener = de.DiscordEventListener("123", lambda s: None)
+    listener.start()
+    assert wait_until(lambda: len(first.received) >= 3)
+    monkeypatch.setattr(de, "_STOP_TIMEOUT", 0)
+    listener.stop()  # returns before the worker has exited
+    assert listener._stop_event is not None
+    listener._thread.join(5)
+    assert not listener._thread.is_alive()
+
+    join = frame(1, {"cmd": "DISPATCH", "evt": "ACTIVITY_JOIN", "data": {"secret": "s2"}})
+    server_factory(after_subscribe=join)
+    joins = []
+    listener._on_join = joins.append
+    monkeypatch.setattr(de, "_STOP_TIMEOUT", 5.0)
+    listener.start()
+    assert wait_until(lambda: joins == ["s2"])
+    assert timed_stop(listener) < 1.0
+    assert close_log.closed_once_by_worker()

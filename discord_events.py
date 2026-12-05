@@ -363,6 +363,9 @@ class DiscordEventListener:
         self._stop.clear()
         if _CreateEventW is not None and self._stop_event is None:
             self._stop_event = _CreateEventW(None, True, False, None)
+        elif self._stop_event is not None:
+            # Kept (still set) by a stop() whose worker outlived its wait.
+            _ResetEvent(self._stop_event)
         self._thread = threading.Thread(target=self._run, daemon=True, name="discord-events")
         self._thread.start()
 
