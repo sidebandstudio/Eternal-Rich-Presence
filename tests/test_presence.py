@@ -972,6 +972,20 @@ def test_connect_finishing_after_disconnect_publishes_nothing():
 
 
 def test_synchronous_discovery_cannot_overrun_the_deadline(monkeypatch):
+    """Pipe discovery that never ends on its own (it blocks until the test
+    releases it, which happens only after connect() has returned): connect()
+    must give up at its deadline instead of waiting for it.
+
+    Whether connect() waited for discovery is decided by an event, not by
+    how long it took: discovery is still blocked when connect() returns. The
+    bound on connect()'s own duration is generous (a 0.3 s deadline against
+    a discovery that would block for 30 s), because a hosted CI runner once
+    paused this test for over 4 s while the rest of its run was normal."""
+    import faulthandler
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+
     class BlockingDiscoveryRPC(FakeRPC):
         loop = None
 
@@ -979,7 +993,8 @@ def test_synchronous_discovery_cannot_overrun_the_deadline(monkeypatch):
             self.loop = loop
 
         async def handshake(self):
-            presence_mod.time.sleep(1.0)  # sync pipe discovery inside the coroutine
+            entered.set()
+            release.wait(30)  # synchronous pipe discovery inside the coroutine
 
         def close(self):
             self.closed = True
@@ -991,14 +1006,31 @@ def test_synchronous_discovery_cannot_overrun_the_deadline(monkeypatch):
         cover_upload=False,
         rpc_factory=lambda cid: made.append(BlockingDiscoveryRPC(cid)) or made[-1],
     )
-    started = presence_mod.time.monotonic()
-    with pytest.raises((TimeoutError, DiscordConnectionError)):
-        dp.connect()
-    assert presence_mod.time.monotonic() - started < 0.8
-    # Only one attempt at a time: no pile-up of stuck discovery threads.
-    with pytest.raises(DiscordConnectionError, match="still pending"):
-        dp.connect()
-    dp._connecting.join(3)  # the late attempt finishes...
+    outcome = []
+
+    def connect():
+        try:
+            dp.connect()
+            outcome.append("connected")
+        except Exception as e:
+            outcome.append(type(e))
+
+    caller = threading.Thread(target=connect, daemon=True, name="test-connect")
+    try:
+        caller.start()
+        caller.join(0.3 + 4.0)
+        if caller.is_alive():
+            faulthandler.dump_traceback(all_threads=True)  # where it is stuck
+            pytest.fail("connect() is still waiting on a discovery that hasn't ended")
+        assert entered.is_set() and not release.is_set()  # returned mid-discovery
+        assert outcome == [TimeoutError]
+        # Only one attempt at a time: no pile-up of stuck discovery threads.
+        with pytest.raises(DiscordConnectionError, match="still pending"):
+            dp.connect()
+    finally:
+        release.set()
+    dp._connecting.join(5)  # the late attempt finishes...
+    assert not dp._connecting.is_alive()
     assert not dp.is_connected  # ...and publishes nothing
     assert made[0].closed
     assert len(made) == 1
