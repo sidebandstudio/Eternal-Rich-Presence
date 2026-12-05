@@ -15,6 +15,7 @@ touching a text editor.
 """
 
 import os
+import shutil
 import urllib.parse
 import webbrowser
 
@@ -25,6 +26,7 @@ from app_info import (
     DEFAULT_ASSET_KEY,
     EMBEDDED_CLIENT_ID,
     PLACEHOLDER_CLIENT_ID,
+    config_load_error,
     config_path,
     is_valid_client_id,
 )
@@ -59,11 +61,17 @@ def _write_config(
     Rendering goes through utils.render_config — repr-escaped values and the
     full canonical key set. The privacy toggles come from the GUI checkboxes;
     when None they are preserved from the existing file (rewriting used to
-    silently reset them). The write is atomic, so a failure mid-save can't
-    leave a truncated config.py.
+    silently reset them), or written off if that file can't be read. The
+    write is atomic, so a failure mid-save can't leave a truncated config.py.
     """
     cfg_path = cfg_path or config_path()
-    existing = read_config_values(cfg_path)
+    if auto_accept is None or cover_upload is None:
+        # Probe first: read_config_values logs the load error's message, which
+        # can quote the file (a secret with its quotes removed, say).
+        if config_load_error(cfg_path):
+            existing = {"AUTO_ACCEPT_JOIN_REQUESTS": False, "COVER_ART_UPLOAD": False}
+        else:
+            existing = read_config_values(cfg_path)
     if auto_accept is None:
         auto_accept = existing["AUTO_ACCEPT_JOIN_REQUESTS"]
     if cover_upload is None:
@@ -120,7 +128,10 @@ def _validate_fields(values: dict) -> str | None:
     redirect = values["SPOTIFY_REDIRECT_URI"]
     # Blank is fine: the writer substitutes the default redirect URI.
     if redirect:
-        parts = urllib.parse.urlsplit(redirect)
+        try:
+            parts = urllib.parse.urlsplit(redirect)
+        except ValueError:  # e.g. an unmatched "[" in an IPv6 host
+            return "Spotify Redirect URI must start with http:// or https://"
         if parts.scheme not in ("http", "https") or not parts.hostname:
             return "Spotify Redirect URI must start with http:// or https://"
         try:
@@ -130,24 +141,67 @@ def _validate_fields(values: dict) -> str | None:
     return None
 
 
-def _load_existing() -> dict:
-    """Current config values for prefilling the form (defaults when absent)."""
-    values = read_config_values()
-    out = {
-        key: str(values[key])
-        for key in (
-            "CLIENT_ID",
-            "ASSET_KEY",
-            "SPOTIFY_CLIENT_ID",
-            "SPOTIFY_CLIENT_SECRET",
-            "SPOTIFY_REDIRECT_URI",
-        )
-    }
+_FORM_KEYS = (
+    "CLIENT_ID",
+    "ASSET_KEY",
+    "SPOTIFY_CLIENT_ID",
+    "SPOTIFY_CLIENT_SECRET",
+    "SPOTIFY_REDIRECT_URI",
+)
+
+
+def _initial_state(cfg_path: str) -> tuple[dict, bool, bool, str | None]:
+    """What the form shows: (field values, auto-accept, cover upload, problem).
+
+    ``problem`` is the exception type name when config.py exists but can't be
+    loaded. Then nothing from the file is shown and both privacy toggles
+    start off. The file's real settings are unknown, and showing the defaults
+    (toggles on) as the user's own let Save turn cover uploads back on and
+    drop the Spotify keys without a word."""
+    problem = config_load_error(cfg_path)
+    if problem:
+        log.warning("config.py is unreadable (%s); not prefilling setup", problem)
+        out = dict.fromkeys(_FORM_KEYS, "")
+        auto_accept = cover_upload = False
+    else:
+        values = read_config_values(cfg_path)
+        out = {key: str(values[key]) for key in _FORM_KEYS}
+        auto_accept = values["AUTO_ACCEPT_JOIN_REQUESTS"]
+        cover_upload = values["COVER_ART_UPLOAD"]
     if not out["CLIENT_ID"] or out["CLIENT_ID"] == PLACEHOLDER_CLIENT_ID:
         out["CLIENT_ID"] = EMBEDDED_CLIENT_ID or ""
     if not out["ASSET_KEY"]:
         out["ASSET_KEY"] = DEFAULT_ASSET_KEY
-    return out
+    return out, auto_accept, cover_upload, problem
+
+
+def _backup_unreadable(cfg_path: str) -> str:
+    """Copy an unreadable config.py aside (config.py.bak, then .bak2, ...)
+    before it is replaced, never overwriting an earlier backup."""
+    backup, n = cfg_path + ".bak", 2
+    while os.path.exists(backup):
+        backup, n = f"{cfg_path}.bak{n}", n + 1
+    shutil.copy2(cfg_path, backup)
+    return backup
+
+
+def _save_config(values: dict, auto_accept: bool, cover_upload: bool, cfg_path: str) -> str:
+    """Write the validated form to config.py, keeping a copy of the old file
+    first if it can't be read. A failed backup raises, so nothing is written."""
+    problem = config_load_error(cfg_path)
+    if problem:
+        backup = _backup_unreadable(cfg_path)
+        log.warning("Kept the unreadable config.py (%s) as %s", problem, backup)
+    return _write_config(
+        client_id=values["CLIENT_ID"],
+        asset_key=values["ASSET_KEY"],
+        sp_id=values["SPOTIFY_CLIENT_ID"],
+        sp_secret=values["SPOTIFY_CLIENT_SECRET"],
+        sp_redirect=values["SPOTIFY_REDIRECT_URI"],
+        auto_accept=auto_accept,
+        cover_upload=cover_upload,
+        cfg_path=cfg_path,
+    )
 
 
 def run_setup_gui() -> bool:
@@ -246,7 +300,8 @@ def run_setup_gui() -> bool:
     sep = tk.Frame(content, bg=_ACCENT, height=2)
     sep.pack(fill="x", padx=30, pady=(12, 16))
 
-    existing = _load_existing()
+    cfg_path = config_path()
+    existing, auto_accept_initial, cover_upload_initial, config_problem = _initial_state(cfg_path)
 
     fields: dict[str, tk.Entry] = {}
     secret_shown = tk.BooleanVar(value=False)
@@ -298,6 +353,22 @@ def run_setup_gui() -> bool:
         anchor="w",
     )
     intro.pack(fill="x", padx=30, pady=(0, 16))
+
+    if config_problem:
+        tk.Label(
+            content,
+            text=(
+                f"config.py couldn't be read ({config_problem}), so your saved settings "
+                "aren't shown and both privacy options start off. Saving keeps the old "
+                "file beside it as config.py.bak and writes a new one."
+            ),
+            font=label_font,
+            fg=_ACCENT,
+            bg=_BG,
+            justify="left",
+            wraplength=560,
+            anchor="w",
+        ).pack(fill="x", padx=30, pady=(0, 16))
 
     discord_card = tk.Frame(
         content, bg=_BG_FIELD, highlightthickness=1, highlightbackground=_ENTRY_BORDER
@@ -438,9 +509,8 @@ def run_setup_gui() -> bool:
         pady=5,
     ).pack(side="left", padx=(10, 0))
 
-    privacy_values = read_config_values()
-    auto_accept_var = tk.BooleanVar(value=privacy_values["AUTO_ACCEPT_JOIN_REQUESTS"])
-    cover_upload_var = tk.BooleanVar(value=privacy_values["COVER_ART_UPLOAD"])
+    auto_accept_var = tk.BooleanVar(value=auto_accept_initial)
+    cover_upload_var = tk.BooleanVar(value=cover_upload_initial)
 
     privacy_card = tk.Frame(
         content, bg=_BG_FIELD, highlightthickness=1, highlightbackground=_ENTRY_BORDER
@@ -458,9 +528,12 @@ def run_setup_gui() -> bool:
     tk.Label(
         privacy_card,
         text=(
-            "These control what leaves your machine. Album art is uploaded to a "
-            "public image host so Discord can display it; join requests come from "
-            "anyone who clicks Join on your presence."
+            "These control what leaves your machine. Album art: Discord gets the "
+            "track's public artwork link from Spotify or Apple's catalogue when one "
+            "exists; only otherwise is the image uploaded to litterbox, which deletes "
+            "it after 24 hours. Turned off, there is no lookup and no upload, and the "
+            "app icon is shown instead. Join requests come from anyone who clicks "
+            "Join on your presence."
         ),
         font=small_font,
         fg=_FG_DIM,
@@ -484,7 +557,9 @@ def run_setup_gui() -> bool:
             font=small_font,
         ).pack(anchor="w", padx=16, pady=(0, 4))
 
-    _privacy_check("Upload album art to a public host (live cover art)", cover_upload_var)
+    _privacy_check(
+        "Show album art (catalogue link, or a 24-hour litterbox upload)", cover_upload_var
+    )
     _privacy_check('Auto-accept Discord "Listen Along" join requests', auto_accept_var)
     tk.Frame(privacy_card, bg=_BG_FIELD, height=8).pack()
 
@@ -503,7 +578,9 @@ def run_setup_gui() -> bool:
     )
     tray_hint.pack(fill="x", padx=30, pady=(0, 8))
 
-    status_var = tk.StringVar(value="")
+    status_var = tk.StringVar(
+        value=f"config.py couldn't be read ({config_problem})." if config_problem else ""
+    )
     status_label = tk.Label(
         bottom,
         textvariable=status_var,
@@ -524,20 +601,12 @@ def run_setup_gui() -> bool:
             status_var.set(error)
             return
         try:
-            _write_config(
-                client_id=values["CLIENT_ID"],
-                asset_key=values["ASSET_KEY"],
-                sp_id=values["SPOTIFY_CLIENT_ID"],
-                sp_secret=values["SPOTIFY_CLIENT_SECRET"],
-                sp_redirect=values["SPOTIFY_REDIRECT_URI"],
-                auto_accept=auto_accept_var.get(),
-                cover_upload=cover_upload_var.get(),
-            )
+            _save_config(values, auto_accept_var.get(), cover_upload_var.get(), cfg_path)
             saved[0] = True
             root.destroy()
         except Exception as e:
             status_var.set(f"Save failed: {e}")
-            log.error("Setup GUI save failed: %s", e)
+            log.error("Setup GUI save failed: %s", type(e).__name__)
 
     btn_frame = tk.Frame(bottom, bg=_BG)
     btn_frame.pack(fill="x", padx=30, pady=(8, 0))

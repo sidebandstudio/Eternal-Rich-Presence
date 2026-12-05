@@ -80,6 +80,7 @@ def test_half_spotify_credentials_rejected():
         ("http://", "http"),
         ("http://127.0.0.1:abc/callback", "port"),
         ("http://127.0.0.1:99999/callback", "port"),
+        ("http://[::1/callback", "http"),  # unmatched bracket: urlsplit raises
     ],
 )
 def test_bad_redirect_uris(uri, needle):

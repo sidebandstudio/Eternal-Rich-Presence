@@ -55,6 +55,7 @@ from app_info import (
     DEFAULT_SPOTIFY_REDIRECT_URI,
     EMBEDDED_CLIENT_ID,
     PLACEHOLDER_CLIENT_ID,
+    config_load_error,
     is_valid_client_id,
 )
 from logger import get_log_path, get_logger
@@ -161,11 +162,41 @@ def _next_poll_interval(state: str, idle_polls: int) -> int:
 
 
 def _reload_config() -> None:
-    """Force the next ``import config`` to see the file's current contents."""
+    """Force the next ``import config`` to see the file's current contents.
+
+    A file broken since the last load drops the module instead of raising,
+    and only the error type is logged: the message can quote config.py (a
+    NameError names a secret whose quotes were removed)."""
     if "config" in sys.modules:
         import importlib
 
-        importlib.reload(sys.modules["config"])
+        try:
+            importlib.reload(sys.modules["config"])
+        except Exception as e:
+            log.warning("config.py is unreadable (%s)", type(e).__name__)
+            sys.modules.pop("config", None)
+
+
+_UNREADABLE_CONFIG_MSG = (
+    "config.py couldn't be read, so the setting wasn't changed.\n\n"
+    "Fix it with Dev > Open Config File, or save it again from Dev > Open Setup."
+)
+
+
+def _set_config_values(**changes) -> bool:
+    """Apply tray quick-toggles to config.py. Returns False, writing nothing,
+    when the file can't be read: utils.update_config_values would replace it
+    with defaults, dropping the Spotify keys and turning cover uploads on."""
+    path = _config_path()
+    problem = config_load_error(path)
+    if problem:
+        log.warning("Not changing config.py: it is unreadable (%s)", problem)
+        return False
+    from utils import update_config_values
+
+    update_config_values(path, **changes)
+    _reload_config()
+    return True
 
 
 def _create_default_config() -> None:
@@ -198,12 +229,41 @@ def _enable_dpi_awareness() -> None:
             log.debug("DPI awareness unavailable: %s", e)
 
 
-def _msgbox(text: str, title: str = APP_NAME, info: bool = False) -> None:
-    """Show a native Windows message box (works even with --noconsole)."""
+def _log_safe(text: object) -> str:
+    """``text`` as a single log line. Control characters and Unicode line or
+    paragraph separators are escaped, so outside text (track metadata, link
+    contents, exception messages) can't forge extra log entries."""
+    return "".join(
+        c.encode("unicode_escape").decode("ascii")
+        if unicodedata.category(c) in ("Cc", "Zl", "Zp")
+        else c
+        for c in str(text)
+    )
+
+
+_LOG_TITLE_MAX = 80
+
+
+def _log_title(text: str) -> str:
+    """Track text for the log: one escaped line of at most 80 characters.
+    The title (and artist) is the only part of a join link that is ever
+    logged; never the link, its other query values or a join secret."""
+    text = _log_safe(text)
+    return text if len(text) <= _LOG_TITLE_MAX else text[: _LOG_TITLE_MAX - 1] + "…"
+
+
+def _msgbox(
+    text: str, title: str = APP_NAME, info: bool = False, log_text: str | None = None
+) -> None:
+    """Show a native Windows message box (works even with --noconsole).
+
+    The text is logged too, escaped to one line; ``log_text`` replaces it in
+    the log when the dialog shows data that shouldn't be written to disk."""
+    logged = _log_safe(text if log_text is None else log_text)
     if info:
-        log.info("MSGBOX: %s", text)
+        log.info("MSGBOX: %s", logged)
     else:
-        log.error("MSGBOX: %s", text)
+        log.error("MSGBOX: %s", logged)
     try:
         MB_SETFOREGROUND = 0x00010000
         MB_TASKMODAL = 0x00002000
@@ -236,7 +296,63 @@ def _load_tray_icon(path: str | None = None) -> "Image.Image":
             log.warning("Could not load tray icon from %s: %s", path, e)
     else:
         log.warning("Tray icon %s not found; using a generated icon", _TRAY_ICON)
+    return _fallback_tray_image()
+
+
+def _fallback_tray_image() -> "Image.Image":
+    from PIL import Image
+
     return Image.new("RGBA", (64, 64), (233, 69, 96, 255))
+
+
+# How long to keep retrying the notification-area icon before giving up:
+# 30 x 2 s covers Explorer coming up late at sign-in (autostart).
+_TRAY_CONFIRM_ATTEMPTS = 30
+_TRAY_CONFIRM_INTERVAL_SEC = 2.0
+
+
+def _native_tray_icon_present(icon) -> bool:
+    """Whether the shell really has our notification-area icon.
+
+    pystray 0.19.5 ignores Shell_NotifyIconW's result for NIM_ADD and marks
+    the icon visible anyway. NIM_MODIFY fails for an icon the shell doesn't
+    have, so it doubles as an existence check. Anything that stops the check
+    itself (another backend, changed pystray internals) counts as present:
+    the check must never turn a working tray into a startup failure."""
+    if os.name != "nt":
+        return True
+    try:
+        from pystray._util import win32
+
+        data = win32.NOTIFYICONDATAW(
+            cbSize=ctypes.sizeof(win32.NOTIFYICONDATAW),
+            hWnd=icon._hwnd,
+            hID=id(icon),
+            uFlags=win32.NIF_TIP,
+            szTip=_fit_tooltip(icon.title),
+        )
+        return bool(win32.Shell_NotifyIcon(win32.NIM_MODIFY, data))
+    except Exception as e:
+        log.debug("Tray icon check unavailable: %s", type(e).__name__)
+        return True
+
+
+def _confirm_tray_icon(is_present, re_add, stop_event: threading.Event) -> bool:
+    """Wait for the native icon to exist, re-adding it between checks.
+
+    NIM_ADD fails while Explorer is still starting and can time out on a busy
+    system, so a single failed check isn't fatal. Returns False only if the
+    icon never appeared; quitting during the wait isn't a startup failure."""
+    for _ in range(_TRAY_CONFIRM_ATTEMPTS):
+        if is_present():
+            return True
+        if stop_event.wait(_TRAY_CONFIRM_INTERVAL_SEC):
+            return True
+        try:
+            re_add()
+        except Exception as e:
+            log.debug("Tray icon re-add failed: %s", type(e).__name__)
+    return is_present()
 
 
 def _clean_text(text: str) -> str:
@@ -281,13 +397,14 @@ def _open_apple_music_search(track_name: str, artist_name: str) -> bool:
     search_url = "https://music.apple.com/search?term=" + urllib.parse.quote(search_query, safe="")
     try:
         opened = webbrowser.open(search_url)
+        # Fixed messages: the URL carries the track from a join link.
         if opened:
-            log.info("Opened Apple Music search fallback: %s", search_url)
+            log.info("Opened an Apple Music search")
         else:
-            log.warning("Browser declined Apple Music fallback URL: %s", search_url)
+            log.warning("The browser declined the Apple Music search")
         return bool(opened)
     except Exception as e:
-        log.warning("Could not open browser for Apple Music search: %s — use: %s", e, search_url)
+        log.warning("Could not open the browser for an Apple Music search (%s)", type(e).__name__)
         return False
 
 
@@ -419,6 +536,31 @@ def _configured_client_id() -> str:
     return cid if is_valid_client_id(cid) else ""
 
 
+_registered_discord_id = ""
+
+
+def _register_discord_handler(cid: str) -> None:
+    """Point discord-<cid>:// at this app, once per id per process.
+
+    Called at startup and again by host mode once it has the final id: on a
+    clean account config.py doesn't exist at startup, so the handler used to
+    be skipped and Discord couldn't launch the app for a Join. ``cid`` must
+    already be validated, because it becomes part of a registry key path."""
+    global _registered_discord_id
+    if not cid or cid == _registered_discord_id:
+        return
+    try:
+        from utils import register_discord_launch
+
+        if register_discord_launch(cid, silent=True):
+            _registered_discord_id = cid
+            log.info("discord-%s:// protocol registered successfully", cid)
+        else:
+            log.warning("discord-%s:// registration failed", cid)
+    except Exception as e:
+        log.warning("Discord protocol registration error: %s", type(e).__name__)
+
+
 def _build_spotify_provider():
     """Construct a SpotifyProvider from config, or None if unconfigured.
 
@@ -455,6 +597,7 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
 
     parsed, error = parse_join_secret(uri)
     if error:
+        log.info("Listen Along link ignored: %s", _log_safe(error)[:40])  # a reason code
         _msgbox(
             "This Listen Along link is invalid or incomplete.\n\n"
             "Ask your friend to copy a fresh link and try again.",
@@ -468,9 +611,8 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
     position_sec = parsed["position_sec"]
 
     display = f"{track_name} by {artist_name}" if artist_name else track_name
-    # %r: the title comes from a link anyone can craft, and a raw newline
-    # in it would forge extra log lines.
-    log.info("[SYNC] Attempting to join %r at %ds", display, position_sec)
+    # The title comes from a link anyone can craft: escaped and capped.
+    log.info("[SYNC] Attempting to join '%s' at %ds", _log_title(display), position_sec)
 
     position_ms = position_sec * 1000
 
@@ -478,7 +620,9 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
         sp = spotify_provider if spotify_provider is not None else _build_spotify_provider()
         if sp is not None:
             if sp.search_and_play(track_name, artist_name, position_ms=position_ms):
-                log.info("Playback started on Spotify: %r at %ds", display, position_sec)
+                log.info(
+                    "Playback started on Spotify: '%s' at %ds", _log_title(display), position_sec
+                )
                 return 0
             err = sp.last_error or ""
             # Transient Spotify states (no active device / server error) tell the
@@ -525,7 +669,8 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
                 log.debug("Spotify join failed (reason: %s)", err)
             log.debug("Spotify search_and_play returned False, falling back to Apple Music")
     except Exception as e:
-        log.warning("Spotify sync unavailable (falling back to Apple Music): %s", e, exc_info=True)
+        # Type only: Spotify errors can quote the search URL, i.e. the track.
+        log.warning("Spotify sync unavailable (%s); falling back to Apple Music", type(e).__name__)
 
     if _open_apple_music_search(track_name, artist_name):
         return 0
@@ -534,6 +679,7 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
         f"We couldn't start playback automatically.\n\nSearch for this track manually:\n{display}",
         "Listen Along",
         info=True,
+        log_text="Listen Along: couldn't start playback automatically",
     )
     return 1
 
@@ -608,6 +754,8 @@ def run_host_mode() -> int:
             )
             return 1
 
+    _register_discord_handler(CLIENT_ID)
+
     from manager import ProviderManager
 
     provider_list = []
@@ -661,7 +809,8 @@ def run_host_mode() -> int:
         from discord_events import DiscordEventListener
 
         def _on_join_event(secret: str):
-            log.debug("Dispatching ACTIVITY_JOIN to listener mode: %s", secret)
+            # Never the secret itself, at any level.
+            log.info("Join received from Discord; starting Listen Along")
             threading.Thread(
                 target=run_listener_mode,
                 args=(secret,),
@@ -682,6 +831,7 @@ def run_host_mode() -> int:
     stop_event = threading.Event()
     paused = threading.Event()
     restart_requested = threading.Event()
+    tray_failed = threading.Event()
     setup_lock = threading.Lock()
     tray = None
 
@@ -758,6 +908,7 @@ def run_host_mode() -> int:
 
     signal.signal(signal.SIGINT, _sigint_handler)
 
+    tray_error = None
     try:
         import pystray
 
@@ -949,14 +1100,13 @@ def run_host_mode() -> int:
         def on_toggle_cover_upload(_icon, _item):
             new_value = not _config_bool("COVER_ART_UPLOAD", True)
             try:
-                from utils import update_config_values
-
-                update_config_values(COVER_ART_UPLOAD=new_value)
-                _reload_config()
+                if not _set_config_values(COVER_ART_UPLOAD=new_value):
+                    _msgbox(_UNREADABLE_CONFIG_MSG)
+                    return
                 dp.set_cover_upload(new_value)
-                log.info("Cover art upload %s", "enabled" if new_value else "disabled")
+                log.info("Album art %s", "enabled" if new_value else "disabled")
             except Exception as e:
-                log.error("Could not update COVER_ART_UPLOAD: %s", e, exc_info=True)
+                log.error("Could not update COVER_ART_UPLOAD: %s", type(e).__name__)
                 _msgbox("The setting couldn't be saved. Check the log for details.")
 
         def _auto_accept_checked(_item):
@@ -965,15 +1115,14 @@ def run_host_mode() -> int:
         def on_toggle_auto_accept(_icon, _item):
             new_value = not _config_bool("AUTO_ACCEPT_JOIN_REQUESTS", True)
             try:
-                from utils import update_config_values
-
-                update_config_values(AUTO_ACCEPT_JOIN_REQUESTS=new_value)
-                _reload_config()
+                if not _set_config_values(AUTO_ACCEPT_JOIN_REQUESTS=new_value):
+                    _msgbox(_UNREADABLE_CONFIG_MSG)
+                    return
                 if evt_listener is not None:
                     evt_listener.set_auto_accept(new_value)
                 log.info("Auto-accept join requests %s", "enabled" if new_value else "disabled")
             except Exception as e:
-                log.error("Could not update AUTO_ACCEPT_JOIN_REQUESTS: %s", e, exc_info=True)
+                log.error("Could not update AUTO_ACCEPT_JOIN_REQUESTS: %s", type(e).__name__)
                 _msgbox("The setting couldn't be saved. Check the log for details.")
 
         def on_help(_icon, _item):
@@ -1026,16 +1175,22 @@ def run_host_mode() -> int:
                 )
                 return
             if _copy_to_clipboard(link):
-                log.info("Listen Along link copied: %s", link)
+                log.info("Listen Along link copied")
             else:
-                _msgbox(f"Listen Along link:\n{link}", info=True)
+                _msgbox(f"Listen Along link:\n{link}", info=True, log_text="Showed the link")
 
-        def on_log_join_secret(_icon, _item):
+        def on_show_join_secret(_icon, _item):
+            # On screen only: a join secret never goes into the log.
             link = _build_listen_link()
             if link is None:
-                log.info("[DEBUG] No track playing — no join_secret to show")
+                _msgbox("No track is playing, so there is no join secret.", info=True)
                 return
-            log.info("[DEBUG] Current join_secret: %s", link)
+            _msgbox(
+                f"Current join secret:\n{link}",
+                "Join Secret",
+                info=True,
+                log_text="Showed the current join secret",
+            )
 
         dev_menu = pystray.Menu(
             pystray.MenuItem(_discord_status_label, lambda: None, enabled=False),
@@ -1051,7 +1206,7 @@ def run_host_mode() -> int:
             pystray.MenuItem("Open App Folder", on_open_app_folder),
             pystray.MenuItem("Print Paths To Console", on_print_paths),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Log Join Secret", on_log_join_secret),
+            pystray.MenuItem("Show Join Secret", on_show_join_secret),
             pystray.MenuItem("Open Log File", on_open_log),
             pystray.MenuItem("Copy Log Path", on_copy_log_path),
             pystray.Menu.SEPARATOR,
@@ -1061,7 +1216,7 @@ def run_host_mode() -> int:
         settings_menu = pystray.Menu(
             pystray.MenuItem("Start with Windows", on_toggle_autostart, checked=_autostart_checked),
             pystray.MenuItem(
-                "Upload Album Art", on_toggle_cover_upload, checked=_cover_upload_checked
+                "Show Album Art", on_toggle_cover_upload, checked=_cover_upload_checked
             ),
             pystray.MenuItem(
                 "Auto-Accept Join Requests", on_toggle_auto_accept, checked=_auto_accept_checked
@@ -1089,28 +1244,62 @@ def run_host_mode() -> int:
             pystray.MenuItem("Exit", on_exit),
         )
 
+        def _tray_setup(icon):
+            # Runs on pystray's setup thread. An exception here never reaches
+            # the try around tray.run(), and pystray keeps the message loop
+            # (and our polling) alive with no icon: an invisible process that
+            # holds the single-instance mutex. Every failure therefore ends
+            # the loop explicitly so startup falls through to teardown.
+            try:
+                try:
+                    icon.visible = True
+                except Exception as e:
+                    log.warning(
+                        "Tray icon image rejected (%s); using the generated icon",
+                        type(e).__name__,
+                    )
+                    icon.icon = _fallback_tray_image()
+                    icon.visible = True
+                ok = _confirm_tray_icon(
+                    lambda: _native_tray_icon_present(icon),
+                    getattr(icon, "_show", lambda: None),
+                    stop_event,
+                )
+            except Exception:
+                log.exception("Tray icon could not be shown")
+                ok = False
+            if not ok:
+                tray_failed.set()
+                icon.stop()
+                return
+            log.info("System tray started")
+            if setup_completed:
+                _msgbox(
+                    "Setup is complete.\n\n"
+                    "EternalRichPresence is now running in your system tray.\n"
+                    "Right-click the tray icon any time for controls or troubleshooting.",
+                    "Setup Complete",
+                    info=True,
+                )
+
         tray = pystray.Icon(APP_NAME, icon_image, APP_NAME, menu)
-        log.info("System tray started")
         _refresh_tray_title()
-        if setup_completed:
-            _msgbox(
-                "Setup is complete.\n\n"
-                "EternalRichPresence is now running in your system tray.\n"
-                "Right-click the tray icon any time for controls or troubleshooting.",
-                "Setup Complete",
-                info=True,
-            )
-        tray.run()
+        tray.run(setup=_tray_setup)
+        if tray_failed.is_set():
+            tray_error = "The notification-area icon couldn't be shown."
     except Exception as e:
         log.exception("System tray failed")
+        tray_error = str(e)
+
+    if tray_error is not None:
         if not _HAS_CONSOLE:
             # The release exe has no console, so a console fallback left an
             # invisible process broadcasting presence that only Task Manager
             # could stop, while its mutex blocked every relaunch.
-            _msgbox(f"System tray failed to start:\n{e}\n\n{APP_NAME} will close.")
+            _msgbox(f"System tray failed to start:\n{tray_error}\n\n{APP_NAME} will close.")
         else:
             _msgbox(
-                f"System tray failed to start:\n{e}\n\n"
+                f"System tray failed to start:\n{tray_error}\n\n"
                 "Falling back to console mode (Ctrl+C to quit)."
             )
             try:
@@ -1132,7 +1321,7 @@ def run_host_mode() -> int:
         _release_single_instance()
         _restart_self()
 
-    return 0
+    return 1 if tray_error is not None else 0
 
 
 def _clear_presence() -> int:
@@ -1245,18 +1434,7 @@ def main() -> int:
     except Exception as e:
         log.warning("eternalrp:// registration error: %s", e)
 
-    try:
-        # Validated: the id becomes part of a registry key path.
-        _cid = _configured_client_id()
-        if _cid:
-            from utils import register_discord_launch
-
-            if register_discord_launch(_cid, silent=True):
-                log.info("discord-%s:// protocol registered successfully", _cid)
-            else:
-                log.warning("discord-%s:// registration failed", _cid)
-    except Exception as e:
-        log.warning("Discord protocol registration error: %s", e)
+    _register_discord_handler(_configured_client_id())
 
     if "--register-uri" in args:
         from utils import register_uri_scheme as _reg
@@ -1356,7 +1534,7 @@ def _extract_discord_join(arg: str) -> str:
             return secret if secret.startswith("eternalrp://") else f"eternalrp://sync?{secret}"
         return ""
     except Exception as e:
-        log.debug("_extract_discord_join failed for %r: %s", arg[:80] if arg else "", e)
+        log.debug("Discord join link could not be parsed (%s)", type(e).__name__)
         return ""
 
 

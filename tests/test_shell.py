@@ -14,6 +14,7 @@ import logging
 import os
 import sys
 import types
+import urllib.parse
 
 import pytest
 
@@ -216,3 +217,37 @@ def test_cli_output_printed_with_console(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["EternalRichPresence", "--version"])
     assert main.main() == 0
     assert main.APP_VERSION in capsys.readouterr().out
+
+
+@pytest.fixture
+def erp_records():
+    """Every record the app's 'erp' logger writes (it doesn't propagate)."""
+    records = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = _Collect(level=logging.DEBUG)
+    erp_log = logging.getLogger("erp")
+    erp_log.addHandler(handler)
+    yield records
+    erp_log.removeHandler(handler)
+
+
+def test_listen_along_failure_cannot_forge_log_lines(monkeypatch, erp_records):
+    monkeypatch.setattr(main, "_build_spotify_provider", lambda: None)
+    monkeypatch.setattr(main, "_open_apple_music_search", lambda *_a: False)
+    forged = "Song\n2026-12-04 10:00:00  INFO     erp.main  Forged entry"
+    link = "eternalrp://sync?track=" + urllib.parse.quote(forged) + "&artist=A%0D%0AB&pos=1"
+    assert main.run_listener_mode(link) == 1
+    written = [r.getMessage() for r in erp_records]
+    assert written, "expected the failure to be logged"
+    for line in written:
+        assert "\n" not in line and "\r" not in line, line
+
+
+def test_msgbox_escapes_control_characters(erp_records):
+    main._msgbox("line one\nline two three\x1b[31m", info=True)
+    logged = [r.getMessage() for r in erp_records if r.getMessage().startswith("MSGBOX")]
+    assert logged == ["MSGBOX: line one\\nline two\\u2028three\\x1b[31m"]
