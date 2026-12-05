@@ -6,12 +6,14 @@
 # Free Software Foundation, either version 3 of the License, or (at your
 # option) any later version. See <https://www.gnu.org/licenses/> for details.
 
+import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Callable, Optional
+from collections.abc import Callable
 
 from app_info import (
     APP_NAME,
@@ -73,13 +75,16 @@ def render_config(
         "# Set to False to ignore join requests from people who click Join.\n"
         f"AUTO_ACCEPT_JOIN_REQUESTS = {bool(auto_accept_join_requests)!r}\n"
         "\n"
-        "# Privacy: upload album art to a public host so Discord can show it.\n"
-        "# Set to False to use the static app icon instead.\n"
+        "# Privacy: show album art in Discord. Public artwork URLs are used when\n"
+        "# they exist (Spotify's own; Apple Music titles are looked up by title and\n"
+        "# artist on Apple's iTunes Search). Only otherwise is the art uploaded to\n"
+        "# an expiring public image host. Set to False to use the static app icon\n"
+        "# and never look up or upload artwork.\n"
         f"COVER_ART_UPLOAD = {bool(cover_art_upload)!r}\n"
     )
 
 
-def read_config_values(path: Optional[str] = None) -> dict:
+def read_config_values(path: str | None = None) -> dict:
     """Tolerantly read config.py, returning defaults for anything missing or
     broken. Used to preserve settings (e.g. the privacy toggles) across
     rewrites and to prefill the setup GUI."""
@@ -100,7 +105,7 @@ def read_config_values(path: Optional[str] = None) -> dict:
     return values
 
 
-def update_config_values(path: Optional[str] = None, **changes) -> str:
+def update_config_values(path: str | None = None, **changes) -> str:
     """Rewrite config.py with ``changes`` applied on top of current values.
 
     Backs the tray quick-toggles: everything not being changed round-trips
@@ -122,7 +127,7 @@ def update_config_values(path: Optional[str] = None, **changes) -> str:
     return write_config_file(content, path)
 
 
-def write_config_file(content: str, path: Optional[str] = None) -> str:
+def write_config_file(content: str, path: str | None = None) -> str:
     """Atomically write config.py (temp file + rename), returning its path.
 
     A crash mid-write must never leave a truncated config.py behind."""
@@ -134,7 +139,7 @@ def write_config_file(content: str, path: Optional[str] = None) -> str:
     return path
 
 
-def resource_path(name: str) -> Optional[str]:
+def resource_path(name: str) -> str | None:
     """Locate a bundled resource: PyInstaller _MEIPASS first, then beside the
     exe, then the source tree. Returns None if the file doesn't exist."""
     if getattr(sys, "frozen", False):
@@ -148,8 +153,8 @@ def resource_path(name: str) -> Optional[str]:
     return src if os.path.isfile(src) else None
 
 
-# catbox/litterbox reject some non-browser User-Agents, so uploads use a
-# browser-like UA. 0x0 accepts anything; keeping it uniform avoids three copies.
+# litterbox rejects some non-browser User-Agents, so uploads use a
+# browser-like UA.
 _UPLOAD_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -178,7 +183,7 @@ def _multipart_post(
     filename: str,
     validate: Callable[[str], bool],
     timeout: float = 10.0,
-) -> Optional[str]:
+) -> str | None:
     """POST a multipart/form-data request with one file part.
 
     Returns the response body (a URL) if it is non-empty and passes ``validate``,
@@ -218,13 +223,10 @@ def _multipart_post(
     return None
 
 
-def _valid_url(url: str, must_contain: str = "") -> bool:
-    return url.startswith(("http://", "https://")) and len(url) < 500 and (must_contain in url)
-
-
-# Cover-art upload hosts, tried in order. Expiring hosts come first so that
-# "now playing" artwork is not permanently published; permanent catbox.moe is
-# only the last-resort fallback.
+# Cover-art upload host: the last resort when no public artwork URL exists.
+# Only an expiring host is used, so "now playing" artwork is never published
+# permanently. 0x0.st (its rules forbid automated mass uploads) and the
+# permanent catbox.moe fallback were dropped.
 _UPLOAD_HOSTS = (
     {
         "name": "litterbox.catbox.moe",
@@ -232,31 +234,14 @@ _UPLOAD_HOSTS = (
         "fields": {"reqtype": "fileupload", "time": "24h"},
         "file_field": "fileToUpload",
         # Litterbox serves uploads from litter.catbox.moe (NOT "litterbox").
-        "validate": lambda u: _valid_url(u, "litter."),
-    },
-    {
-        "name": "0x0.st",
-        "url": "https://0x0.st",
-        "fields": {"expires": "24"},
-        "file_field": "file",
-        "validate": lambda u: _valid_url(u, "0x0.st"),
-    },
-    {
-        "name": "catbox.moe",
-        "url": "https://catbox.moe/user/api.php",
-        "fields": {"reqtype": "fileupload"},
-        "file_field": "fileToUpload",
-        "validate": lambda u: _valid_url(u, "catbox.moe"),
+        "validate": lambda u: u.startswith("https://litter.catbox.moe/") and public_url_ok(u),
     },
 )
 
 
-def upload_cover_art(thumbnail_bytes: bytes) -> Optional[str]:
-    """Upload image bytes to a public host and return the URL, or None.
-
-    Tries expiring hosts first (litterbox 24h, then 0x0 24h) and falls back to
-    the permanent catbox.moe only if both fail.
-    """
+def upload_cover_art(thumbnail_bytes: bytes) -> str | None:
+    """Upload image bytes to an expiring public host (litterbox, 24h) and
+    return the URL, or None if the host is down or refuses the upload."""
     if not thumbnail_bytes or len(thumbnail_bytes) > 20 * 1024 * 1024:
         return None
     content_type, ext = _detect_image_format(thumbnail_bytes)
@@ -264,8 +249,7 @@ def upload_cover_art(thumbnail_bytes: bytes) -> Optional[str]:
 
     for host in _UPLOAD_HOSTS:
         try:
-            # Short per-host timeout: this runs on the poll thread, and three
-            # dead hosts at 10s each used to stall presence updates for ~30s.
+            # Short timeout: this runs on the poll thread.
             url = _multipart_post(
                 host["url"],
                 host["fields"],
@@ -285,8 +269,98 @@ def upload_cover_art(thumbnail_bytes: bytes) -> Optional[str]:
         except Exception as e:
             log.debug("%s upload failed: %s", host["name"], e)
 
-    log.warning("Cover art upload failed (all hosts tried)")
+    log.warning("Cover art upload failed")
     return None
+
+
+# Discord rejects the whole activity when an asset image or a details/state
+# link is longer than 256 characters, so longer URLs are dropped, never cut.
+_DISCORD_URL_MAX = 256
+
+
+def public_url_ok(url) -> bool:
+    """True for an https URL short enough for a Discord activity field."""
+    return isinstance(url, str) and url.startswith("https://") and len(url) <= _DISCORD_URL_MAX
+
+
+_ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
+_ITUNES_ART_SIZE = re.compile(r"/\d+x\d+bb\.")
+
+
+def _catalog_norm(text) -> str:
+    return " ".join(str(text or "").casefold().split())
+
+
+def _pick_itunes_result(results, title: str, artist: str, album: str = "") -> dict | None:
+    """Return the search result for this exact song, or None.
+
+    The title must match exactly (case/space-insensitive) and the artist must
+    overlap, so an unrelated song's artwork is never shown. A result from the
+    same album wins over the same song on another release.
+    """
+    want_title = _catalog_norm(title)
+    want_artist = _catalog_norm(artist)
+    want_album = _catalog_norm(album)
+    if not want_title or not isinstance(results, list):
+        return None
+    fallback = None
+    for r in results:
+        if not isinstance(r, dict) or _catalog_norm(r.get("trackName")) != want_title:
+            continue
+        got_artist = _catalog_norm(r.get("artistName"))
+        if want_artist and not (
+            got_artist and (want_artist in got_artist or got_artist in want_artist)
+        ):
+            continue
+        if want_album and _catalog_norm(r.get("collectionName")) == want_album:
+            return r
+        if fallback is None:
+            fallback = r
+    return fallback
+
+
+def _catalog_links(result: dict) -> dict:
+    """Extract Discord-safe public URLs from an iTunes Search result."""
+    art = result.get("artworkUrl100")
+    if isinstance(art, str):
+        # mzstatic serves any size from the same path; 100px looks blurry.
+        art = _ITUNES_ART_SIZE.sub("/512x512bb.", art, count=1)
+    links = {
+        "cover_url": art,
+        "track_url": result.get("trackViewUrl"),
+        "artist_url": result.get("artistViewUrl"),
+    }
+    return {k: (v if public_url_ok(v) else None) for k, v in links.items()}
+
+
+def lookup_itunes_catalog(title: str, artist: str, album: str = "") -> dict | None:
+    """Find public artwork and links for a song via Apple's keyless iTunes
+    Search API.
+
+    Returns a dict with ``cover_url``/``track_url``/``artist_url`` (any may be
+    None) on a match, ``{}`` when the catalog has no such song, and None when
+    the lookup itself failed (offline, throttled), so callers can retry later.
+    Only the title and artist are sent, to Apple.
+    """
+    title = (title or "").strip()
+    if not title:
+        return {}
+    term = f"{title} {(artist or '').strip()}".strip()
+    query = urllib.parse.urlencode(
+        {"term": term[:200], "media": "music", "entity": "song", "limit": 10}
+    )
+    req = urllib.request.Request(f"{_ITUNES_SEARCH_URL}?{query}")
+    req.add_header("User-Agent", f"{APP_NAME}/1.0")
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            # A search page is a few KB; cap the read against a broken proxy.
+            payload = json.loads(resp.read(512 * 1024).decode("utf-8", errors="replace"))
+    except Exception as e:
+        log.debug("iTunes catalog lookup failed: %s", e)
+        return None
+    results = payload.get("results") if isinstance(payload, dict) else None
+    match = _pick_itunes_result(results, title, artist, album)
+    return _catalog_links(match) if match else {}
 
 
 def _encode_within(text: str, max_encoded_len: int) -> str:
@@ -335,7 +409,7 @@ def build_join_secret(track: str, artist: str = "", position_sec: int = 0) -> st
     return f"eternalrp://sync?track={encoded_track}&artist={encoded_artist}&pos={safe_pos}"
 
 
-def parse_join_secret(uri: str) -> tuple[Optional[dict], Optional[str]]:
+def parse_join_secret(uri: str) -> tuple[dict | None, str | None]:
     """Parse an eternalrp:// URI into track details."""
     if not uri or not uri.startswith("eternalrp://"):
         return None, "invalid_scheme"
@@ -375,7 +449,7 @@ def parse_join_secret(uri: str) -> tuple[Optional[dict], Optional[str]]:
     }, None
 
 
-def _protocol_command(exe_path: Optional[str] = None) -> str:
+def _protocol_command(exe_path: str | None = None) -> str:
     """Build the shell command a protocol handler should invoke.
 
     When running from source, the interpreter alone would swallow the URI
@@ -389,7 +463,7 @@ def _protocol_command(exe_path: Optional[str] = None) -> str:
     return f'"{os.path.abspath(sys.executable)}" "{script}" "%1"'
 
 
-def _register_protocol(protocol: str, exe_path: Optional[str], silent: bool) -> bool:
+def _register_protocol(protocol: str, exe_path: str | None, silent: bool) -> bool:
     """Register a URL protocol handler under HKCU (no admin required)."""
     try:
         import winreg
@@ -415,13 +489,20 @@ def _register_protocol(protocol: str, exe_path: Optional[str], silent: bool) -> 
         return False
 
 
-def register_uri_scheme(exe_path: Optional[str] = None, silent: bool = False) -> bool:
+def register_uri_scheme(exe_path: str | None = None, silent: bool = False) -> bool:
     """Register the eternalrp:// protocol handler for the current Windows user."""
     return _register_protocol("eternalrp", exe_path, silent)
 
 
+def _valid_client_id(client_id) -> bool:
+    """A Discord application id is a numeric snowflake. Anything else (the
+    placeholder, a typo, a stray backslash) must never become part of a
+    registry key path under HKCU\\Software\\Classes."""
+    return re.fullmatch(r"[0-9]{15,25}", str(client_id or "").strip()) is not None
+
+
 def register_discord_launch(
-    client_id: str, exe_path: Optional[str] = None, silent: bool = False
+    client_id: str, exe_path: str | None = None, silent: bool = False
 ) -> bool:
     """Register discord-{client_id}:// protocol so Discord can launch the app on Join.
 
@@ -429,7 +510,12 @@ def register_discord_launch(
     Rich Presence.  Discord opens ``discord-{client_id}://join/{secret}`` and
     the OS launches the registered command with the URL as an argument.
     """
-    return _register_protocol(f"discord-{client_id}", exe_path, silent)
+    if not _valid_client_id(client_id):
+        log.warning("Not registering discord-<id>://: %r is not a Discord client id", client_id)
+        if not silent:
+            print(f"Not a Discord client id: {client_id!r}", file=sys.stderr)
+        return False
+    return _register_protocol(f"discord-{str(client_id).strip()}", exe_path, silent)
 
 
 def _delete_key_tree(root, subkey: str) -> None:
@@ -464,8 +550,8 @@ def unregister_protocols(client_id: str = "") -> bool:
 
     ok = True
     protocols = ["eternalrp"]
-    if client_id:
-        protocols.append(f"discord-{client_id}")
+    if _valid_client_id(client_id):
+        protocols.append(f"discord-{str(client_id).strip()}")
     for protocol in protocols:
         try:
             _delete_key_tree(winreg.HKEY_CURRENT_USER, rf"SOFTWARE\Classes\{protocol}")

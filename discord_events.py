@@ -24,7 +24,7 @@ import os
 import struct
 import threading
 import time
-from typing import Callable, Optional
+from collections.abc import Callable
 
 from logger import get_logger
 
@@ -105,7 +105,7 @@ def _is_valid_handle(h) -> bool:
     return h is not None and h != 0 and h != _INVALID_HANDLE
 
 
-def _open_pipe() -> Optional[int]:
+def _open_pipe() -> int | None:
     """Connect to the first available Discord IPC pipe."""
     for i in range(10):
         path = f"\\\\.\\pipe\\discord-ipc-{i}"
@@ -183,7 +183,7 @@ def _wait_for_frame(handle: int, deadline: float) -> bool:
     return False
 
 
-def _read(handle: int, timeout_ms: int = 5000) -> Optional[dict]:
+def _read(handle: int, timeout_ms: int = 5000) -> dict | None:
     """Blocking read of a single RPC frame with timeout.
 
     Returns the parsed JSON dict, ``None`` on timeout, or raises
@@ -208,6 +208,8 @@ def _read(handle: int, timeout_ms: int = 5000) -> Optional[dict]:
             except (json.JSONDecodeError, UnicodeDecodeError) as e:
                 log.warning("Invalid RPC frame JSON: %s", e)
                 raise _PipeBroken("Invalid JSON in RPC frame") from e
+            if not isinstance(payload, dict):
+                raise _PipeBroken(f"RPC frame is not a JSON object: {type(payload).__name__}")
 
         if op == _OP_PING:
             _write(handle, _OP_PONG, payload)
@@ -224,12 +226,12 @@ class DiscordEventListener:
         self._client_id = client_id
         self._on_join = on_join
         self._auto_accept = auto_accept
-        self._handle: Optional[int] = None
+        self._handle: int | None = None
         # Serializes handle teardown between stop() (tray/main thread) and the
         # worker's finally block — an unsynchronized double CloseHandle could
         # close an unrelated handle if Windows reused the value in between.
         self._handle_lock = threading.Lock()
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
     def start(self):
@@ -244,9 +246,16 @@ class DiscordEventListener:
 
     def stop(self):
         self._stop.set()
-        self._close_handle()
+        # The worker notices the flag within one 2s read timeout and closes
+        # its own handle. Closing it from here while the worker may still be
+        # mid-call risked a ReadFile/WriteFile on a handle value Windows had
+        # already reused; only force-close if the worker is stuck.
         if self._thread is not None:
             self._thread.join(timeout=3)
+            if self._thread.is_alive():
+                self._close_handle()
+        else:
+            self._close_handle()
 
     def set_auto_accept(self, enabled: bool):
         """Live-apply the AUTO_ACCEPT_JOIN_REQUESTS privacy toggle."""
@@ -334,8 +343,14 @@ class DiscordEventListener:
 
     def _handle_event(self, data: dict):
         evt = data.get("evt")
+        # Event bodies come from another process; never assume their shape.
+        body = data.get("data")
+        if not isinstance(body, dict):
+            body = {}
         if evt == "ACTIVITY_JOIN":
-            secret = data.get("data", {}).get("secret", "")
+            secret = body.get("secret")
+            if not isinstance(secret, str):
+                secret = ""
             log.info("ACTIVITY_JOIN received: %s", secret)
             if secret:
                 try:
@@ -344,9 +359,11 @@ class DiscordEventListener:
                     log.error("Join handler error: %s", e)
 
         elif evt == "ACTIVITY_JOIN_REQUEST":
-            user = data.get("data", {}).get("user", {})
-            uid = user.get("id", "")
-            uname = user.get("username", "?")
+            user = body.get("user")
+            if not isinstance(user, dict):
+                user = {}
+            uid = str(user.get("id") or "")
+            uname = str(user.get("username") or "?")
             if not self._auto_accept:
                 log.info("Join request from %s ignored (auto-accept disabled)", uname)
                 return

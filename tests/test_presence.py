@@ -24,6 +24,14 @@ from providers.base import TrackInfo  # noqa: E402
 PAD = "⠀"  # U+2800, the pad char used for 1-char fields
 
 
+@pytest.fixture(autouse=True)
+def no_catalog_network(monkeypatch):
+    """Tests never reach the iTunes Search API; default to "not in catalog"."""
+    calls = []
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: calls.append(a) or {})
+    return calls
+
+
 class FakeRPC:
     def __init__(self, client_id):
         self.client_id = client_id
@@ -70,7 +78,15 @@ def make_dp(cover_upload=False):
     return dp, factory
 
 
-def track(title="Song Title", artist="Artist", album="Album", pos=10, cover=None, duration=None):
+def track(
+    title="Song Title",
+    artist="Artist",
+    album="Album",
+    pos=10,
+    cover=None,
+    duration=None,
+    **urls,
+):
     return TrackInfo(
         title=title,
         artist=artist,
@@ -78,6 +94,7 @@ def track(title="Song Title", artist="Artist", album="Album", pos=10, cover=None
         position_sec=pos,
         duration_sec=duration,
         cover_art=cover,
+        **urls,
     )
 
 
@@ -346,3 +363,250 @@ def test_transient_missing_cover_keeps_cache(monkeypatch):
     dp._last_update_time = 0
     dp.update(track(cover=b"img"))  # identical bytes return
     assert len(calls) == 1  # no redundant re-upload
+
+
+def test_listening_card_shows_track_title_in_member_list():
+    dp, factory = make_dp()
+    dp.update(track())
+    kw = factory.last.updates[-1]
+    # 2 = Listening ("Listening to ..."), not 3 = Watching (PR #9) or the
+    # default 0 = Playing that issue #8 reported.
+    assert kw["activity_type"] == 2
+    # 2 = Details: the member list reads "Listening to <title>" instead of
+    # "Listening to EternalRichPresence".
+    assert kw["status_display_type"] == 2
+
+
+def test_pypresence_enums_are_passed_not_bare_ints(monkeypatch):
+    # pypresence >= 4.5 does ``activity_type.value``; a bare int raised
+    # AttributeError on every update and dropped the connection each poll.
+    import enum
+    import types
+
+    class ActivityType(enum.IntEnum):
+        LISTENING = 2
+
+    class StatusDisplayType(enum.IntEnum):
+        DETAILS = 2
+
+    fake_types = types.ModuleType("pypresence.types")
+    fake_types.ActivityType = ActivityType
+    fake_types.StatusDisplayType = StatusDisplayType
+    monkeypatch.setitem(sys.modules, "pypresence", types.ModuleType("pypresence"))
+    monkeypatch.setitem(sys.modules, "pypresence.types", fake_types)
+
+    dp, factory = make_dp()
+    dp.update(track())
+    kw = factory.last.updates[-1]
+    assert kw["activity_type"] is ActivityType.LISTENING
+    assert kw["status_display_type"] is StatusDisplayType.DETAILS
+
+
+def test_unrelated_type_error_still_surfaces_as_connection_error():
+    dp, factory = make_dp()
+
+    def broken_update(**kw):
+        raise TypeError("something else entirely")
+
+    factory.last.update = broken_update
+    for key in ("activity_type", "status_display_type"):
+        dp._unsupported_kw.add(key)
+    with pytest.raises(DiscordConnectionError):
+        dp.update(track())
+
+
+def test_discord_payload_rejection_keeps_connection():
+    class ServerError(Exception):
+        """Stand-in for pypresence.exceptions.ServerError."""
+
+    dp, factory = make_dp()
+    rpc = factory.last
+    calls = []
+
+    def rejecting_update(**kw):
+        calls.append(kw)
+        raise ServerError("Child 'activity' ... is invalid")
+
+    rpc.update = rejecting_update
+    dp.update(track())  # no DiscordConnectionError: the pipe is fine
+    assert dp.is_connected
+    assert len(factory.instances) == 1
+    dp.update(track())  # debounced: not resent every poll
+    assert len(calls) == 1
+
+
+def test_newest_kwargs_dropped_first_on_older_pypresence():
+    dp, factory = make_dp()
+    real_update = factory.last.update
+    seen = []
+
+    def pypresence_4_5_update(**kw):
+        seen.append(set(kw))
+        if "details_url" in kw or "state_url" in kw:
+            raise TypeError("update() got an unexpected keyword argument 'details_url'")
+        real_update(**kw)
+
+    factory.last.update = pypresence_4_5_update
+    dp.update(track(track_url="https://open.spotify.com/track/x"))
+    sent = factory.last.updates[-1]
+    assert "activity_type" in sent and "status_display_type" in sent
+    assert dp._unsupported_kw == {"details_url", "state_url"}
+
+
+SPOTIFY_ART = "https://i.scdn.co/image/ab67616d00001e02aaaa"
+
+
+def boom(*_a, **_k):
+    raise AssertionError("must not be called")
+
+
+def test_provider_cover_url_sent_without_upload_or_lookup(monkeypatch, no_catalog_network):
+    monkeypatch.setattr(presence_mod, "upload_cover_art", boom)
+    dp, factory = make_dp(cover_upload=True)
+    dp.update(track(cover_url=SPOTIFY_ART), "Spotify")
+    kw = factory.last.updates[-1]
+    assert kw["large_image"] == SPOTIFY_ART
+    assert kw["small_image"] == "apple_music" and kw["small_text"] == "Spotify"
+    assert no_catalog_network == []
+
+
+def test_cover_toggle_off_never_looks_up_or_uploads(monkeypatch, no_catalog_network):
+    monkeypatch.setattr(presence_mod, "upload_cover_art", boom)
+    dp, factory = make_dp(cover_upload=False)
+    dp.update(
+        track(
+            cover=b"img",
+            cover_url=SPOTIFY_ART,
+            track_url="https://open.spotify.com/track/1",
+        )
+    )
+    kw = factory.last.updates[-1]
+    assert kw["large_image"] == "apple_music"
+    assert no_catalog_network == []
+    # Links the provider already had are not cover art and still go out.
+    assert kw["details_url"] == "https://open.spotify.com/track/1"
+
+
+def test_catalog_artwork_preferred_over_upload(monkeypatch):
+    monkeypatch.setattr(presence_mod, "upload_cover_art", boom)
+    hits = []
+    found = {
+        "cover_url": "https://is1-ssl.mzstatic.com/image/thumb/a/512x512bb.jpg",
+        "track_url": "https://music.apple.com/us/album/x?i=1",
+        "artist_url": "https://music.apple.com/us/artist/y/2",
+    }
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: hits.append(a) or found)
+    dp, factory = make_dp(cover_upload=True)
+    dp.update(track(cover=b"smtc-thumb"), "Apple Music")
+    kw = factory.last.updates[-1]
+    assert kw["large_image"] == found["cover_url"]
+    assert kw["details_url"] == found["track_url"]
+    assert kw["state_url"] == found["artist_url"]
+    assert hits == [("Song Title", "Artist", "Album")]
+    dp._last_update_time = 0
+    dp.update(track(cover=b"smtc-thumb"), "Apple Music")
+    assert len(hits) == 1  # cached per song
+
+
+def test_catalog_miss_falls_back_to_upload(monkeypatch, no_catalog_network):
+    monkeypatch.setattr(presence_mod, "upload_cover_art", lambda b: "https://litter.example/u.jpg")
+    dp, factory = make_dp(cover_upload=True)
+    dp.update(track(cover=b"local-file-art"))
+    assert factory.last.updates[-1]["large_image"] == "https://litter.example/u.jpg"
+    dp._last_update_time = 0
+    dp.update(track(cover=b"local-file-art"))
+    assert len(no_catalog_network) == 1  # a miss is not re-asked every poll
+
+
+def test_failed_catalog_lookup_is_retried_later(monkeypatch):
+    calls = []
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: calls.append(a))
+    dp, factory = make_dp(cover_upload=True)
+    dp.update(track())
+    dp._last_update_time = 0
+    dp.update(track())
+    assert len(calls) == 1  # backed off, not hammered
+    key = next(iter(dp._catalog_cache))
+    dp._catalog_cache[key] = ({}, 0.0)  # retry window elapsed
+    dp._last_update_time = 0
+    dp.update(track())
+    assert len(calls) == 2
+
+
+def test_unusable_urls_are_dropped_not_truncated(monkeypatch):
+    monkeypatch.setattr(presence_mod, "upload_cover_art", lambda b: None)
+    dp, factory = make_dp(cover_upload=True)
+    long_url = "https://i.scdn.co/" + "a" * 300
+    dp.update(
+        track(
+            cover_url=long_url,
+            track_url="http://insecure.example/track",
+            artist_url="javascript:alert(1)",
+        )
+    )
+    kw = factory.last.updates[-1]
+    assert kw["large_image"] == "apple_music"
+    assert "details_url" not in kw and "state_url" not in kw
+
+
+def test_position_clamped_into_track_bounds():
+    dp, factory = make_dp()
+    dp.update(track(pos=-50, duration=200))
+    kw = factory.last.updates[-1]
+    assert kw["start"] <= presence_mod.time.time() + 1  # never in the future
+    dp.update(track(title="Stale", pos=10_000, duration=200))
+    kw = factory.last.updates[-1]
+    assert kw["end"] - kw["start"] == 200
+    assert kw["start"] >= presence_mod.time.time() - 201
+
+
+class FakeLoop:
+    def __init__(self):
+        self.closed = False
+
+    def is_running(self):
+        return False
+
+    def close(self):
+        self.closed = True
+
+
+def test_failed_connect_closes_pypresence_event_loops():
+    made = []
+
+    class LoopyRPC(FakeRPC):
+        def __init__(self, client_id):
+            super().__init__(client_id)
+            self.loop = FakeLoop()  # Presence() makes one...
+            made.append(self.loop)
+
+        def connect(self):
+            self.loop = FakeLoop()  # ...and connect() another
+            made.append(self.loop)
+            raise FileNotFoundError("Discord is not running")
+
+    dp = DiscordPresence("123", cover_upload=False, rpc_factory=LoopyRPC)
+    with pytest.raises(FileNotFoundError):
+        dp.connect()
+    assert len(made) == 2 and all(loop.closed for loop in made)
+
+
+def test_successful_connect_closes_only_the_orphaned_loop():
+    loops = {}
+
+    class LoopyRPC(FakeRPC):
+        def __init__(self, client_id):
+            super().__init__(client_id)
+            self.loop = loops.setdefault("init", FakeLoop())
+
+        def connect(self):
+            self.loop = loops.setdefault("live", FakeLoop())
+
+        def close(self):
+            raise OSError("pipe already gone")
+
+    dp = DiscordPresence("123", cover_upload=False, rpc_factory=LoopyRPC)
+    dp.connect()
+    assert loops["init"].closed and not loops["live"].closed
+    dp._drop_connection()  # close() failed, but the loop is still released
+    assert loops["live"].closed
