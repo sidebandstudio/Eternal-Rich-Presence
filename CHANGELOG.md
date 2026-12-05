@@ -45,7 +45,7 @@ application id, the app keeps using it.
 - Album art from public catalog addresses: Spotify's own image, or Apple's
   iTunes Search for Apple Music and iTunes. Uploading the image is now only
   the last resort.
-- A Settings menu in the tray with Start with Windows, Upload Album Art and
+- A Settings menu in the tray with Start with Windows, Show Album Art and
   Auto-Accept Join Requests, plus the same privacy switches in the setup
   window and as `COVER_ART_UPLOAD` and `AUTO_ACCEPT_JOIN_REQUESTS` in
   `config.py`.
@@ -62,7 +62,8 @@ application id, the app keeps using it.
   gone.
 - The log moved to `%LOCALAPPDATA%\EternalRichPresence`, out of folders
   such as Downloads or Desktop that are often synced to the cloud. It holds
-  your listening history and the names of people who joined you.
+  your listening history. Only if that folder can't be used does it fall
+  back to the folder of the exe, which may be synced.
 - The Spotify sign-in token moved to the same per-user folder.
 - Dev > Open Config File opens `config.py` in Notepad.
 - The app checks for music less often after two minutes with nothing
@@ -126,8 +127,12 @@ application id, the app keeps using it.
   Secret, into the log. The app no longer runs `config.py` to read it.
 - Join links and join secrets, which carry a song and a playback position,
   are no longer written to the log.
-- Switching Upload Album Art off mid-song could still let a lookup already
-  under way send the song to Apple and put its artwork on Discord.
+- Switching Show Album Art off mid-song could still let a lookup or upload
+  already under way send the song to Apple or the artwork to Litterbox, and
+  put its artwork on Discord. Turning it off now stops both at once.
+- Some Spotify and Discord errors wrote request addresses (holding the song
+  you joined), server replies or quoted credentials to the log. Errors are
+  now logged without them.
 - The Discord application id from `config.py` became part of a registry key
   path without being checked. It must now be a numeric Discord id.
 - Building from a checkout with a `config.py` in it froze that file, and

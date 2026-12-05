@@ -34,8 +34,8 @@ def _is_writable_dir(path: str) -> bool:
 
 def _log_dir() -> str:
     # Per-user and away from the exe: a portable exe often sits in a synced
-    # Downloads or Desktop folder, and the log holds listening history and
-    # the names of people who joined. app_root() is the fallback for source
+    # Downloads or Desktop folder, and the log holds listening history.
+    # app_root() is the fallback for source
     # runs off Windows. An unset LOCALAPPDATA must not become a relative
     # "EternalRichPresence" directory in the current working directory.
     local = os.environ.get("LOCALAPPDATA", "")

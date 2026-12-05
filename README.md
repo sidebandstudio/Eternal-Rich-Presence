@@ -45,7 +45,7 @@ On launch the app registers two link handlers for your Windows account, `eternal
 | Repair Listen Along | Registers the link handlers again |
 | Pause / Resume | Stops or restarts sending your activity to Discord |
 | Reconnect to Discord | Drops and reopens the Discord connection |
-| Settings | Start with Windows, Upload Album Art, Auto-Accept Join Requests |
+| Settings | Start with Windows, Show Album Art, Auto-Accept Join Requests |
 | Help | Opens this page |
 | Dev | Open Setup, Open Config File, Open App Folder, Open Log File, Copy Log Path, Remove Listen Along Links and other support tools |
 | Exit | Clears your activity and quits |
@@ -74,13 +74,13 @@ This is everything the app sends, to whom, when, and how to turn it off. There i
 
 **Song title and artist, to Apple (artwork lookup).**
 - What: the title and artist, sent to Apple's public iTunes Search service (`itunes.apple.com`) to find the official artwork and the song's catalog page. No account or key is involved.
-- When: with **Settings > Upload Album Art** on (the default), for songs whose player gave no usable artwork address. That is every Apple Music and iTunes song, and a Spotify song only when Spotify's own image address is missing or unusable. Each song is looked up once; the app asks again after an hour if Apple had no match, or after a minute if the lookup failed.
-- Turn off: **Settings > Upload Album Art**. With it off the app does no lookup and no upload, and Discord shows the app's own icon.
+- When: with **Settings > Show Album Art** on (the default), for songs whose player gave no usable artwork address. That is every Apple Music and iTunes song, and a Spotify song only when Spotify's own image address is missing or unusable. Each song is looked up once; the app asks again after an hour if Apple had no match, or after a minute if the lookup failed.
+- Turn off: **Settings > Show Album Art**. With it off the app does no lookup and no upload, and Discord shows the app's own icon. Turning it off also stops a lookup or upload that is already under way.
 
 **Album art image, to Litterbox (upload).**
 - What: the artwork image, uploaded to [Litterbox](https://litterbox.catbox.moe), a public file host. Anyone with the link can open it, and Litterbox deletes it after 24 hours. Like any web host, Litterbox sees your IP address.
-- When: with Upload Album Art on, only if neither the player nor Apple's catalog gave an artwork address and the player supplied the image itself. Only the Apple Music app supplies images. Each image is uploaded once and reused; one still in use after about 23 hours is uploaded again before Litterbox deletes it.
-- Turn off: **Settings > Upload Album Art**.
+- When: with Show Album Art on, only if neither the player nor Apple's catalog gave an artwork address and the player supplied the image itself. Only the Apple Music app supplies images. Each image is uploaded once and reused; one still in use after about 23 hours is uploaded again before Litterbox deletes it.
+- Turn off: **Settings > Show Album Art**.
 
 **Your Spotify account, to Spotify.**
 - What: your Spotify app's Client ID and Client Secret and your sign-in token; requests for what is playing; and, when you join someone, a search for their song's title and artist and a request to play the match on your active Spotify device.
@@ -94,14 +94,14 @@ This is everything the app sends, to whom, when, and how to turn it off. There i
 
 **Songs you join, to Spotify or Apple.**
 - What: when you click Join on a friend's activity or open an `eternalrp://` link, the app searches for that song's title and artist on Spotify and plays it, if you have Spotify set up and signed in. Otherwise, or if that fails, it opens a search for the title and artist on `music.apple.com` in your browser.
-- When: only when you join or open a link. This happens whatever Upload Album Art is set to.
+- When: only when you join or open a link. This happens whatever Show Album Art is set to.
 - Turn off: don't click Join or open the link.
 
 **The log, kept on your PC.**
 - Where: `%LOCALAPPDATA%\EternalRichPresence\eternalrp.log`. Only if that folder can't be used, the log goes next to the exe instead, and if that fails, to your temp folder. Next to the exe it is in whatever folder you keep the exe in, so if that folder syncs to OneDrive or another cloud service, the log syncs too.
-- What: the songs you played, the titles of songs you joined, the Discord usernames of people who asked to join you, and file paths that include your Windows user name. Join links and join secrets are deliberately left out.
-- Size: it rotates at 2 MB and keeps three old copies.
-- It never leaves your PC unless you send it to someone.
+- What: the songs you played, the titles of songs you joined, and file paths that include your Windows user name. Join links, join secrets and anything about the people who ask to join you are deliberately left out, as are your Spotify credentials and sign-in token, and the request addresses and error text of the services the app talks to.
+- Size: it rotates at 2 MB and keeps three old copies (one in the temp-folder fallback).
+- The app never sends it anywhere. If it ended up next to the exe in a folder that syncs to the cloud, your sync service uploads it like any other file there.
 
 <a id="quick-start-prebuilt"></a>
 
