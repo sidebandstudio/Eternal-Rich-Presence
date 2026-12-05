@@ -432,6 +432,8 @@ def resource_path(name: str) -> str | None:
 
 # Per socket operation; the total deadline is passed per request.
 _SOCKET_TIMEOUT = 5.0
+# Largest piece of a request body handed to the socket at once.
+_SEND_CHUNK = 64 * 1024
 # getaddrinfo() cannot be interrupted, so it runs on a helper thread the
 # request stops waiting for at its deadline. During a resolver outage each
 # stuck helper holds a slot; with none free a request fails at once instead
@@ -444,17 +446,24 @@ class _NotAdmitted(Exception):
 
 
 def _abort_socket(sock) -> None:
-    """Stop all traffic on ``sock`` without closing it under its user.
+    """Stop all traffic on ``sock`` and wake whatever is waiting on it.
 
-    SO_LINGER 0 makes the eventual close a reset that discards unsent data;
+    SO_LINGER 0 makes the close a reset that discards unsent data;
     socket.socket's own shutdown (SSLSocket.shutdown() would also drop its
     TLS state under a thread that may be using it) wakes a blocked read or
-    write at once."""
+    write on POSIX at once."""
     linger = struct.pack("HH" if os.name == "nt" else "ii", 1, 0)
     with contextlib.suppress(OSError):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
     with contextlib.suppress(OSError):
         socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    if os.name == "nt":
+        # On Windows a shutdown does not wake a call waiting on the socket
+        # (CPython waits in select() until its timeout); closing it does.
+        # _real_close: close() defers while http.client's response reader
+        # still holds the socket.
+        with contextlib.suppress(OSError):
+            getattr(sock, "_real_close", sock.close)()
 
 
 class _Guard:
@@ -604,14 +613,26 @@ class _GuardedConnection:
             self._connecting = False
 
     def send(self, data):
-        if self._gate_passed or self._connecting:
+        if self._connecting:
             return super().send(data)
-        if self.sock is None:
-            self.connect()  # outside the gate: connecting sends nothing
-        self._gate_passed = True
-        if not self._guard.gate(self._guard.cancel):
-            raise _NotAdmitted("Request not admitted")
-        return super().send(data)
+        if not self._gate_passed:
+            if self.sock is None:
+                self.connect()  # outside the gate: connecting sends nothing
+            self._gate_passed = True
+            if not self._guard.gate(self._guard.cancel):
+                raise _NotAdmitted("Request not admitted")
+        if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) <= _SEND_CHUNK:
+            return super().send(data)
+        # A large body goes in chunks: Windows completes one big send at
+        # once, buffering all of it in the kernel, where an abort can no
+        # longer stop it. In chunks at most a socket buffer's worth is
+        # queued, and nothing more is handed over once cancelled.
+        view = memoryview(data)
+        for start in range(0, len(view), _SEND_CHUNK):
+            if self._guard.remaining() <= 0:
+                raise OSError("Request aborted")
+            super().send(view[start : start + _SEND_CHUNK])
+        return None
 
 
 class _GuardedHTTP(_GuardedConnection, http.client.HTTPConnection):

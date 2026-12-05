@@ -1216,6 +1216,9 @@ def test_opt_out_aborts_an_upload_whose_body_is_still_being_sent(monkeypatch):
     got = {"headers": threading.Event(), "bytes": 0, "ended": threading.Event()}
     resume = threading.Event()
     srv = socket.socket()
+    # A small receive window, as a distant host's would be: Windows'
+    # loopback otherwise lets the paused host absorb the whole body.
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
     srv.bind(("127.0.0.1", 0))
     srv.listen(4)
 
