@@ -1103,42 +1103,6 @@ def test_opt_out_after_the_last_check_sends_no_lookup_or_upload(monkeypatch):
     assert factory.last.updates[-1]["large_image"] == "apple_music"
 
 
-def test_opt_out_returns_only_after_an_artwork_payload_is_out(monkeypatch):
-    """A payload carrying artwork is either sent before set_cover_upload()
-    returns or not at all."""
-    import threading
-
-    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **_k: APPLE_FOUND)
-    dp, factory = make_dp(cover_upload=True)
-    dp.update(track(), "Apple Music")
-    assert factory.last.updates[-1]["large_image"] == APPLE_FOUND["cover_url"]
-
-    in_update, release = threading.Event(), threading.Event()
-    rpc = factory.last
-    real_update = rpc.update
-
-    def slow_update(**kw):
-        in_update.set()
-        release.wait(5)
-        real_update(**kw)
-
-    rpc.update = slow_update
-    dp._last_update_time = 0  # force a refresh carrying the artwork
-    sender = threading.Thread(target=dp.update, args=(track(), "Apple Music"), daemon=True)
-    sender.start()
-    assert in_update.wait(5)
-    toggled = threading.Thread(target=dp.set_cover_upload, args=(False,), daemon=True)
-    toggled.start()
-    toggled.join(0.3)
-    assert toggled.is_alive()  # waits for the payload already being sent
-    release.set()
-    toggled.join(5)
-    sender.join(5)
-    rpc.update = real_update
-    dp.update(track(), "Apple Music")
-    assert factory.last.updates[-1]["large_image"] == "apple_music"
-
-
 # --- bounded artwork work (review finding E) ----------------------------------
 
 
@@ -1233,3 +1197,205 @@ def test_update_while_disconnected_resolves_nothing(monkeypatch):
     with pytest.raises(DiscordConnectionError):
         dp.update(track(cover=b"thumb"), "Apple Music")
     assert runner.jobs == [] and not dp._media_pending
+
+
+# --- final review, item 3: opt-out cancels uploads; no network wait under
+# --- the toggle's lock --------------------------------------------------------
+
+
+def test_opt_out_aborts_an_upload_whose_body_is_still_being_sent(monkeypatch):
+    """The upload host reads the POST headers, then stops reading, so the
+    sender blocks on a 12 MiB body. set_cover_upload(False) must abort it
+    at once: the host never receives the rest of the body."""
+    import socket
+    import threading
+
+    import utils
+
+    body_len = 12 * 1024 * 1024
+    got = {"headers": threading.Event(), "bytes": 0, "ended": threading.Event()}
+    resume = threading.Event()
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+
+    def serve():
+        conn, _ = srv.accept()
+        with conn:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += conn.recv(4096)
+            got["headers"].set()
+            resume.wait(10)  # paused: the client's send blocks
+            conn.settimeout(5)
+            try:
+                while chunk := conn.recv(1 << 20):
+                    got["bytes"] += len(chunk)
+            except OSError:
+                pass  # reset by the aborted client
+            got["ended"].set()
+
+    threading.Thread(target=serve, daemon=True).start()
+    host = dict(utils._UPLOAD_HOSTS[0], url=f"http://127.0.0.1:{srv.getsockname()[1]}/up")
+    monkeypatch.setattr(utils, "_UPLOAD_HOSTS", (host,))
+    monkeypatch.setattr(presence_mod, "upload_cover_art", utils.upload_cover_art)
+    factory = RPCFactory()
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)  # real worker
+    dp.connect()
+    dp.update(track(cover=b"\x89PNG\r\n\x1a\n" + b"x" * body_len), "Apple Music")
+    assert got["headers"].wait(5)
+    presence_mod.time.sleep(0.5)  # the body fills the socket buffers and blocks
+    started = presence_mod.time.monotonic()
+    dp.set_cover_upload(False)
+    assert presence_mod.time.monotonic() - started < 0.2  # never waits on the network
+    assert _wait(lambda: not dp._media_pending, timeout=3)  # the upload gave up
+    resume.set()
+    assert got["ended"].wait(10)
+    srv.close()
+    assert got["bytes"] < body_len - 1024 * 1024  # most of the body never left
+    dp.disconnect()
+
+
+class ReplyingRPC(FakeRPC):
+    """Models pypresence: update() writes the frame with send_data(), then
+    waits for Discord's reply (held until ``reply`` is set)."""
+
+    def __init__(self, client_id):
+        super().__init__(client_id)
+        self.written = []
+        self.reply = None
+
+    def send_data(self, op, payload):
+        self.written.append(payload)
+
+    def update(self, **kw):
+        self.send_data(1, kw)
+        if self.reply is not None:
+            self.reply.wait(5)
+        self.updates.append(kw)
+
+
+def test_opt_out_never_waits_for_a_slow_discord_reply(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **_k: APPLE_FOUND)
+    rpcs = []
+    dp = DiscordPresence(
+        "123",
+        cover_upload=True,
+        rpc_factory=lambda cid: rpcs.append(ReplyingRPC(cid)) or rpcs[-1],
+        media_runner=INLINE,
+    )
+    dp.connect()
+    rpc = rpcs[-1]
+    dp.update(track(), "Apple Music")
+    assert rpc.written[-1]["large_image"] == APPLE_FOUND["cover_url"]
+    rpc.reply = threading.Event()  # Discord stops answering
+    dp._last_update_time = 0
+    sender = threading.Thread(target=dp.update, args=(track(), "Apple Music"), daemon=True)
+    sender.start()
+    assert _wait(lambda: len(rpc.written) == 2)
+    started = presence_mod.time.monotonic()
+    dp.set_cover_upload(False)
+    assert presence_mod.time.monotonic() - started < 0.2
+    rpc.reply.set()
+    sender.join(5)
+    dp.update(track(), "Apple Music")
+    assert rpc.written[-1]["large_image"] == "apple_music"
+
+
+def test_artwork_payload_withdrawn_when_opt_out_lands_before_the_write(monkeypatch):
+    """The toggle flips after the payload was built from artwork but before
+    it is written: the artwork version is never written; the same update
+    goes out with the icon instead."""
+    import threading
+
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **_k: APPLE_FOUND)
+    rpcs = []
+    dp = DiscordPresence(
+        "123",
+        cover_upload=True,
+        rpc_factory=lambda cid: rpcs.append(ReplyingRPC(cid)) or rpcs[-1],
+        media_runner=INLINE,
+    )
+    dp.connect()
+    real_build = presence_mod.build_join_secret
+
+    def build_then_user_opts_out(*args):
+        # On another thread, bounded: a toggle that had to wait for this
+        # update would fail the test instead of hanging it.
+        toggle = threading.Thread(target=dp.set_cover_upload, args=(False,), daemon=True)
+        toggle.start()
+        toggle.join(2)
+        return real_build(*args)
+
+    monkeypatch.setattr(presence_mod, "build_join_secret", build_then_user_opts_out)
+    dp.update(track(), "Apple Music")
+    written = rpcs[-1].written
+    assert [p["large_image"] for p in written] == ["apple_music"]
+    assert "details_url" not in written[0]
+    assert dp._last_cover_url_sent is None
+
+
+def test_real_pypresence_withdraws_an_artwork_payload(answering_discord, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **_k: APPLE_FOUND)
+    dp = DiscordPresence("123", cover_upload=True, media_runner=INLINE)
+    dp.connect()
+    real_build = presence_mod.build_join_secret
+
+    def build_then_user_opts_out(*args):
+        # On another thread, bounded: a toggle that had to wait for this
+        # update would fail the test instead of hanging it.
+        toggle = threading.Thread(target=dp.set_cover_upload, args=(False,), daemon=True)
+        toggle.start()
+        toggle.join(2)
+        return real_build(*args)
+
+    monkeypatch.setattr(presence_mod, "build_join_secret", build_then_user_opts_out)
+    dp.update(track(duration=200), "Apple Music")
+    sent = [frame[1]["args"]["activity"] for frame in answering_discord if frame[0] == 1]
+    assert [a["assets"]["large_image"] for a in sent] == ["apple_music"]
+    assert "send_data" not in vars(dp._rpc)  # the per-call gate was removed
+    dp.disconnect()
+
+
+# --- final review, item 4: deadline covers resolving and connecting; bounded
+# --- workers across reconnects ------------------------------------------------
+
+
+def test_workers_stay_bounded_across_reconnects_while_requests_hang(monkeypatch):
+    import threading
+
+    release = threading.Event()
+    calls = []
+
+    def hung_lookup(*key, **_k):
+        calls.append(key)
+        release.wait(10)  # a request that ignores cancellation
+        return {}
+
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", hung_lookup)
+    monkeypatch.setattr(presence_mod, "upload_cover_art", lambda b, **_k: None)
+    before = set(_media_threads())
+    factory = RPCFactory()
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    peak = 0
+    try:
+        for i in range(30):
+            dp.connect()
+            dp.update(track(title=f"Song {i}", cover=b"%d" % i), "Apple Music")
+            presence_mod.time.sleep(0.01)
+            peak = max(peak, len(set(_media_threads()) - before))
+            dp._drop_connection()  # Discord flapping: no clear, no wait
+        assert peak <= DiscordPresence._MEDIA_WORKERS_MAX
+        assert dp._media_workers <= DiscordPresence._MEDIA_WORKERS_MAX
+        # After the stall, a reconnect still gets its artwork resolved.
+        release.set()
+        dp.connect()
+        dp.update(track(title="After", cover=b"after"), "Apple Music")
+        assert _wait(lambda: any(key[0] == "After" for key in calls))
+    finally:
+        release.set()
+        dp.disconnect()
