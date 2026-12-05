@@ -522,7 +522,7 @@ def run_setup_gui() -> bool:
         activeforeground=_FG,
         relief="flat",
         cursor="hand2",
-        command=lambda: webbrowser.open(f"{APP_REPO_URL}#quick-start-prebuilt"),
+        command=lambda: webbrowser.open(f"{APP_REPO_URL}#spotify-setup"),
         padx=10,
         pady=5,
     ).pack(side="left", padx=(10, 0))
