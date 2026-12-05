@@ -10,7 +10,6 @@ import asyncio
 import hashlib
 import inspect
 import os
-import queue
 import threading
 import time
 import uuid
@@ -144,6 +143,8 @@ class DiscordPresence:
     _CATALOG_MISS_TTL = 3600
     _CATALOG_RETRY_INTERVAL = 60
     _CATALOG_CACHE_MAX = 128
+    # An artwork job that waited longer than this for the worker is dropped.
+    _MEDIA_JOB_TTL = 15
     # Optional update() kwargs, newest first: an older pypresence that rejects
     # a tier with TypeError gets it dropped for the rest of the session.
     _OPTIONAL_KW_TIERS = (
@@ -167,12 +168,14 @@ class DiscordPresence:
         # Artwork lookups and uploads run off the poll thread. Test seam:
         # ``media_runner(job)`` runs a job (defaults to a worker thread).
         self._media_runner = media_runner
-        self._media_queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._media_thread: threading.Thread | None = None
-        # Guards the cover-art toggle, its generation and every media cache,
-        # so a lookup is admitted, and its result kept, only under the
-        # setting that was in force when it was decided.
+        # Guards the cover-art toggle, its generation, every media cache and
+        # the worker's single job slot, so a lookup is admitted, and its
+        # result kept, only under the setting that was in force when it was
+        # decided.
         self._media_lock = threading.Lock()
+        self._media_cond = threading.Condition(self._media_lock)
+        self._media_next: tuple | None = None  # (job_key, job, queued_at)
+        self._media_worker: object | None = None  # the live worker's token
         self._media_generation = 0
         self._media_pending: set = set()
         self._rpc = None
@@ -311,6 +314,7 @@ class DiscordPresence:
     def disconnect(self):
         with self._lock:
             self._connect_epoch += 1  # a pending connect must not publish
+            self._stop_media()
             rpc, self._rpc = self._rpc, None
             if rpc is None:
                 return
@@ -330,6 +334,7 @@ class DiscordPresence:
     def _drop_connection(self):
         """Discard a connection whose pipe is already dead (no clear attempt)."""
         with self._lock:
+            self._stop_media()
             rpc, self._rpc = self._rpc, None
             if rpc is None:
                 return
@@ -341,10 +346,6 @@ class DiscordPresence:
             self._reset_send_state()
 
     def update(self, track: TrackInfo, provider_name: str = ""):
-        # Never blocks: artwork not resolved yet is looked up (or uploaded)
-        # on the media worker, and the static icon shows until it is.
-        cover_url, links, media_gen = self._resolve_media(track)
-
         title_raw = (track.title or "").strip() or "Unknown"
         artist_raw = (track.artist or "").strip() or "Unknown Artist"
         details = _fit_field(title_raw)
@@ -365,6 +366,10 @@ class DiscordPresence:
         with self._lock:
             if self._rpc is None:
                 raise DiscordConnectionError("Discord RPC is not connected")
+            # Never blocks: artwork not resolved yet is looked up (or
+            # uploaded) on the media worker, and the static icon shows until
+            # it is. Only while connected: disconnect() drains that work.
+            cover_url, links, media_gen = self._resolve_media(track)
             self.current_track = track
 
             track_changed = track_key != self._last_track_key
@@ -384,55 +389,61 @@ class DiscordPresence:
                     # resolved: send the icon and only the provider's links.
                     cover_url = None
                     links = _public_links(track.track_url, track.artist_url)
-            cover_changed = cover_url != self._last_cover_url_sent
-            stale = (now - self._last_update_time) >= self._REFRESH_INTERVAL
-            if not (track_changed or seeked or cover_changed or stale):
-                return
+                cover_changed = cover_url != self._last_cover_url_sent
+                stale = (now - self._last_update_time) >= self._REFRESH_INTERVAL
+                if not (track_changed or seeked or cover_changed or stale):
+                    return
 
-            # The join secret carries the raw title/artist (not the padded
-            # display strings) so the listener's search matches the real track.
-            join_secret = build_join_secret(title_raw, artist_raw, pos)
+                # The join secret carries the raw title/artist (not the padded
+                # display strings) so the listener's search matches the real track.
+                join_secret = build_join_secret(title_raw, artist_raw, pos)
 
-            update_kw = dict(
-                state=state,
-                details=details,
-                party_id=self._party_id,
-                # One open slot is required for Discord to render the Join
-                # button; the "1 of 2" count itself is cosmetic.
-                party_size=[1, 2],
-                join=join_secret,
-                start=locked_start,
-                large_image=cover_url if cover_url else self._asset_key,
-                large_text=large_text,
-            )
-            # Clicking the title or artist opens its public catalog page.
-            if links["track_url"]:
-                update_kw["details_url"] = links["track_url"]
-            if links["artist_url"]:
-                update_kw["state_url"] = links["artist_url"]
-            # Type 2 (Listening) shows "Listening to ..." with a progress bar
-            # instead of "Playing <app name>"; status_display_type 2 puts the
-            # track title, not the app name, in the member list (issue #8).
-            update_kw.update(_listening_kwargs())
-            if locked_start is not None and track.duration_sec:
-                # With an end timestamp Discord shows a real progress bar.
-                update_kw["end"] = locked_start + int(track.duration_sec)
-            # Discord only renders small_text when a small_image accompanies it.
-            if provider_name and cover_url:
-                update_kw["small_image"] = self._asset_key
-                update_kw["small_text"] = provider_name
-
-            try:
-                self._send(update_kw)
-            except Exception as e:
-                if not _is_payload_rejection(e):
-                    log.error("Discord RPC update failed: %s (track=%s)", e, details, exc_info=True)
+                update_kw = dict(
+                    state=state,
+                    details=details,
+                    party_id=self._party_id,
+                    # One open slot is required for Discord to render the Join
+                    # button; the "1 of 2" count itself is cosmetic.
+                    party_size=[1, 2],
+                    join=join_secret,
+                    start=locked_start,
+                    large_image=cover_url if cover_url else self._asset_key,
+                    large_text=large_text,
+                )
+                # Clicking the title or artist opens its public catalog page.
+                if links["track_url"]:
+                    update_kw["details_url"] = links["track_url"]
+                if links["artist_url"]:
+                    update_kw["state_url"] = links["artist_url"]
+                # Type 2 (Listening) shows "Listening to ..." with a progress bar
+                # instead of "Playing <app name>"; status_display_type 2 puts the
+                # track title, not the app name, in the member list (issue #8).
+                update_kw.update(_listening_kwargs())
+                if locked_start is not None and track.duration_sec:
+                    # With an end timestamp Discord shows a real progress bar.
+                    update_kw["end"] = locked_start + int(track.duration_sec)
+                # Discord only renders small_text when a small_image accompanies it.
+                if provider_name and cover_url:
+                    update_kw["small_image"] = self._asset_key
+                    update_kw["small_text"] = provider_name
+                # Sent under the toggle's lock: once set_cover_upload(False)
+                # returns, no payload carrying artwork goes out.
+                try:
+                    self._send(update_kw)
+                    error = None
+                except Exception as e:
+                    error = e
+            if error is not None:
+                if not _is_payload_rejection(error):
+                    log.error(
+                        "Discord RPC update failed: %s (track=%s)", error, details, exc_info=error
+                    )
                     self._drop_connection()
-                    raise DiscordConnectionError(str(e)) from e
+                    raise DiscordConnectionError(str(error)) from error
                 # Discord refused this payload but the pipe is fine: keep the
                 # connection and hold off until the next track or refresh,
                 # instead of reconnecting every poll.
-                log.warning("Discord rejected the presence update: %s (track=%s)", e, details)
+                log.warning("Discord rejected the presence update: %s (track=%s)", error, details)
 
             # Commit debounce state only once Discord answered (accepted or
             # refused), so a dead-pipe send is retried next poll instead of
@@ -504,7 +515,7 @@ class DiscordPresence:
             if submit:
                 self._media_pending.add(job_key)
         if submit:
-            self._run_media_job(lambda: self._media_job(track, gen, job_key))
+            self._run_media_job(job_key, lambda: self._media_job(track, gen, job_key))
             with self._media_lock:
                 if gen != self._media_generation:
                     return None, _public_links(track.track_url, track.artist_url), gen
@@ -555,12 +566,27 @@ class DiscordPresence:
         """Call with ``_media_lock`` held."""
         return self._cover_upload and gen == self._media_generation
 
+    def _gate(self, gen: int):
+        """The ``gate`` for a utils network call: sends the request only if
+        the cover setting is still the one in force at ``gen``, deciding and
+        sending under the lock set_cover_upload() takes, so no request starts
+        once an opt-out has returned."""
+
+        def gate(send) -> bool:
+            with self._media_lock:
+                if not self._admitted(gen):
+                    return False
+                send()
+                return True
+
+        return gate
+
     def _media_job(self, track: TrackInfo, gen: int, job_key) -> None:
         """Look up, then if needed upload, the artwork for ``track``.
 
-        Each network request is admitted under the lock only if the cover
-        setting is unchanged since ``gen``, and its result is dropped if the
-        setting changed while it was in flight.
+        Each network request is sent only through ``_gate(gen)``, and its
+        result is dropped if the setting changed (or the presence
+        disconnected) while it was in flight.
         """
         try:
             key = self._catalog_key(track)
@@ -570,7 +596,7 @@ class DiscordPresence:
                 entry = self._catalog_cache.get(key) if key is not None else None
                 need_lookup = key is not None and (entry is None or time.time() >= entry[1])
             if need_lookup:
-                result = lookup_itunes_catalog(*key)
+                result = lookup_itunes_catalog(*key, gate=self._gate(gen))
                 with self._media_lock:
                     if not self._admitted(gen):
                         return
@@ -582,7 +608,7 @@ class DiscordPresence:
                 ready = self._cached_media(track)[0]
             if ready:
                 return
-            url = upload_cover_art(track.cover_art)
+            url = upload_cover_art(track.cover_art, gate=self._gate(gen))
             with self._media_lock:
                 if self._admitted(gen):
                     self._store_upload(_art_hash(track.cover_art), url)
@@ -624,22 +650,55 @@ class DiscordPresence:
             self._UPLOAD_RETRY_INTERVAL,
         )
 
-    def _run_media_job(self, job) -> None:
+    def _run_media_job(self, job_key, job) -> None:
+        """Hand ``job`` to the media worker.
+
+        Only the newest job waits: one not yet started is replaced (its
+        track and artwork bytes released), so a run of skipped tracks never
+        builds a backlog.
+        """
         if self._media_runner is not None:
             self._media_runner(job)
             return
-        with self._media_lock:
-            if self._media_thread is None or not self._media_thread.is_alive():
-                self._media_thread = threading.Thread(
-                    target=self._media_loop, daemon=True, name="presence-media"
-                )
-                self._media_thread.start()
-        self._media_queue.put(job)
+        with self._media_cond:
+            if self._media_next is not None:
+                self._media_pending.discard(self._media_next[0])
+            self._media_next = (job_key, job, time.monotonic())
+            if self._media_worker is None:
+                token = object()
+                self._media_worker = token
+                threading.Thread(
+                    target=self._media_loop, args=(token,), daemon=True, name="presence-media"
+                ).start()
+            self._media_cond.notify()
 
-    def _media_loop(self) -> None:
-        # Blocks on the queue when idle: no wakeups without work.
+    def _stop_media(self) -> None:
+        """Drop waiting artwork work and stop the worker (disconnect).
+
+        A request already in flight finishes within its deadline; its result
+        is discarded and the worker then exits.
+        """
+        with self._media_cond:
+            self._media_generation += 1
+            self._media_next = None
+            self._media_pending.clear()
+            self._media_worker = None
+            self._media_cond.notify_all()
+
+    def _media_loop(self, token) -> None:
+        # Blocks on the condition when idle: no wakeups without work.
         while True:
-            job = self._media_queue.get()
+            with self._media_cond:
+                while self._media_worker is token and self._media_next is None:
+                    self._media_cond.wait()
+                if self._media_worker is not token:
+                    return
+                job_key, job, queued_at = self._media_next
+                self._media_next = None
+                if time.monotonic() - queued_at > self._MEDIA_JOB_TTL:
+                    # Waited out a slow request; the next poll asks again.
+                    self._media_pending.discard(job_key)
+                    continue
             try:
                 job()
             except Exception as e:

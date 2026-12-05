@@ -28,7 +28,9 @@ PAD = "⠀"  # U+2800, the pad char used for 1-char fields
 def no_catalog_network(monkeypatch):
     """Tests never reach the iTunes Search API; default to "not in catalog"."""
     calls = []
-    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: calls.append(a) or {})
+    monkeypatch.setattr(
+        presence_mod, "lookup_itunes_catalog", lambda *a, **_k: calls.append(a) or {}
+    )
     return calls
 
 
@@ -227,7 +229,9 @@ def test_connect_failure_leaves_disconnected():
 
 
 def test_small_image_paired_with_cover(monkeypatch):
-    monkeypatch.setattr(presence_mod, "upload_cover_art", lambda b: "https://litter.example/a.jpg")
+    monkeypatch.setattr(
+        presence_mod, "upload_cover_art", lambda b, **_k: "https://litter.example/a.jpg"
+    )
     factory = RPCFactory()
     dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
     dp.connect()
@@ -250,7 +254,7 @@ def test_upload_failure_backs_off_then_retries(monkeypatch):
     calls = []
     result = {"url": None}
     monkeypatch.setattr(
-        presence_mod, "upload_cover_art", lambda b: calls.append(1) or result["url"]
+        presence_mod, "upload_cover_art", lambda b, **_k: calls.append(1) or result["url"]
     )
     factory = RPCFactory()
     dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
@@ -279,7 +283,7 @@ def test_cover_cache_holds_multiple_albums(monkeypatch):
     monkeypatch.setattr(
         presence_mod,
         "upload_cover_art",
-        lambda b: calls.append(b) or f"https://litter.example/{len(calls)}.jpg",
+        lambda b, **_k: calls.append(b) or f"https://litter.example/{len(calls)}.jpg",
     )
     factory = RPCFactory()
     dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
@@ -298,7 +302,7 @@ def test_cover_url_expires_with_host_ttl(monkeypatch):
     monkeypatch.setattr(
         presence_mod,
         "upload_cover_art",
-        lambda b: calls.append(1) or f"https://litter.example/{len(calls)}.jpg",
+        lambda b, **_k: calls.append(1) or f"https://litter.example/{len(calls)}.jpg",
     )
     factory = RPCFactory()
     dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
@@ -359,7 +363,7 @@ def test_transient_missing_cover_keeps_cache(monkeypatch):
     monkeypatch.setattr(
         presence_mod,
         "upload_cover_art",
-        lambda b: calls.append(1) or "https://litter.example/c.jpg",
+        lambda b, **_k: calls.append(1) or "https://litter.example/c.jpg",
     )
     factory = RPCFactory()
     dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory, media_runner=INLINE)
@@ -502,7 +506,9 @@ def test_catalog_artwork_preferred_over_upload(monkeypatch):
         "track_url": "https://music.apple.com/us/album/x?i=1",
         "artist_url": "https://music.apple.com/us/artist/y/2",
     }
-    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: hits.append(a) or found)
+    monkeypatch.setattr(
+        presence_mod, "lookup_itunes_catalog", lambda *a, **_k: hits.append(a) or found
+    )
     dp, factory = make_dp(cover_upload=True)
     dp.update(track(cover=b"smtc-thumb"), "Apple Music")
     kw = factory.last.updates[-1]
@@ -516,7 +522,9 @@ def test_catalog_artwork_preferred_over_upload(monkeypatch):
 
 
 def test_catalog_miss_falls_back_to_upload(monkeypatch, no_catalog_network):
-    monkeypatch.setattr(presence_mod, "upload_cover_art", lambda b: "https://litter.example/u.jpg")
+    monkeypatch.setattr(
+        presence_mod, "upload_cover_art", lambda b, **_k: "https://litter.example/u.jpg"
+    )
     dp, factory = make_dp(cover_upload=True)
     dp.update(track(cover=b"local-file-art"))
     assert factory.last.updates[-1]["large_image"] == "https://litter.example/u.jpg"
@@ -527,7 +535,7 @@ def test_catalog_miss_falls_back_to_upload(monkeypatch, no_catalog_network):
 
 def test_failed_catalog_lookup_is_retried_later(monkeypatch):
     calls = []
-    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: calls.append(a))
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **_k: calls.append(a))
     dp, factory = make_dp(cover_upload=True)
     dp.update(track())
     dp._last_update_time = 0
@@ -541,7 +549,7 @@ def test_failed_catalog_lookup_is_retried_later(monkeypatch):
 
 
 def test_unusable_urls_are_dropped_not_truncated(monkeypatch):
-    monkeypatch.setattr(presence_mod, "upload_cover_art", lambda b: None)
+    monkeypatch.setattr(presence_mod, "upload_cover_art", lambda b, **_k: None)
     dp, factory = make_dp(cover_upload=True)
     long_url = "https://i.scdn.co/" + "a" * 300
     dp.update(
@@ -631,7 +639,7 @@ APPLE_FOUND = {
 def test_toggle_off_during_lookup_discards_its_result(monkeypatch):
     dp, factory = make_dp(cover_upload=True)
 
-    def lookup_while_user_opts_out(*key):
+    def lookup_while_user_opts_out(*key, **_k):
         dp.set_cover_upload(False)  # tray click lands while the request is out
         return APPLE_FOUND
 
@@ -661,7 +669,7 @@ class Deferred:
 
 def test_queued_lookup_is_not_admitted_after_opt_out(monkeypatch):
     calls = []
-    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: calls.append(a))
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **_k: calls.append(a))
     monkeypatch.setattr(presence_mod, "upload_cover_art", boom)
     runner = Deferred()
     dp, factory = make_dp(cover_upload=True, media_runner=runner)
@@ -677,7 +685,7 @@ def test_queued_lookup_is_not_admitted_after_opt_out(monkeypatch):
 
 
 def test_opt_out_between_resolution_and_send_sends_the_icon(monkeypatch):
-    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: APPLE_FOUND)
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **_k: APPLE_FOUND)
     dp, factory = make_dp(cover_upload=True)
     real_resolve = dp._resolve_media
 
@@ -708,7 +716,7 @@ def test_opt_out_keeps_provider_links_but_not_spotify_art():
 def test_re_enabling_does_not_reuse_results_from_before(monkeypatch):
     calls = []
     monkeypatch.setattr(
-        presence_mod, "lookup_itunes_catalog", lambda *a: calls.append(a) or APPLE_FOUND
+        presence_mod, "lookup_itunes_catalog", lambda *a, **_k: calls.append(a) or APPLE_FOUND
     )
     dp, factory = make_dp(cover_upload=True)
     dp.update(track())
@@ -735,7 +743,7 @@ def test_default_worker_resolves_off_the_poll_thread(monkeypatch):
     release = threading.Event()
     seen_threads = []
 
-    def slow_lookup(*key):
+    def slow_lookup(*key, **_k):
         seen_threads.append(threading.current_thread().name)
         release.wait(5)
         return APPLE_FOUND
@@ -760,7 +768,7 @@ def test_default_worker_resolves_off_the_poll_thread(monkeypatch):
 def test_payload_never_carries_buttons_with_a_join_secret(monkeypatch):
     # Discord rejects an activity with both ("secrets cannot currently be
     # sent with buttons"); this app sends a join secret on every update.
-    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a: APPLE_FOUND)
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **_k: APPLE_FOUND)
     for cover_upload in (False, True):
         dp, factory = make_dp(cover_upload=cover_upload)
         dp.update(track(duration=200, cover=b"x", track_url="https://open.spotify.com/t"), "S")
@@ -1039,3 +1047,186 @@ def _attempt(fn):
     except Exception as e:
         return type(e).__name__
     return None
+
+
+# --- opt-out vs. the hand-off itself (review finding D) ------------------------
+
+
+def test_opt_out_after_the_last_check_sends_no_lookup_or_upload(monkeypatch):
+    """The toggle flips once the job has passed every earlier check and the
+    connection is open: the real request must still not go out."""
+    import socket
+    import threading
+
+    import utils
+
+    received, conns = [], []
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            conns.append(conn)
+            conn.settimeout(1)
+            try:
+                received.append(conn.recv(4096))
+            except OSError:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.getsockname()[1]}"
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", utils.lookup_itunes_catalog)
+    monkeypatch.setattr(presence_mod, "upload_cover_art", utils.upload_cover_art)
+    monkeypatch.setattr(utils, "_ITUNES_SEARCH_URL", base + "/search")
+    monkeypatch.setattr(utils, "_UPLOAD_HOSTS", (dict(utils._UPLOAD_HOSTS[0], url=base + "/up"),))
+
+    dp, factory = make_dp(cover_upload=True)
+    real_connect = utils._GuardedHTTP.connect
+
+    def connect_then_user_opts_out(self):
+        real_connect(self)
+        dp.set_cover_upload(False)  # tray click lands just before dispatch
+
+    monkeypatch.setattr(utils._GuardedHTTP, "connect", connect_then_user_opts_out)
+    dp.update(track(cover=b"\x89PNG\r\n\x1a\nart"), "Apple Music")
+    presence_mod.time.sleep(0.3)
+    srv.close()
+    for conn in conns:
+        conn.close()
+    assert len(conns) == 1  # the lookup connected...
+    assert all(not data for data in received)  # ...and sent nothing
+    assert factory.last.updates[-1]["large_image"] == "apple_music"
+
+
+def test_opt_out_returns_only_after_an_artwork_payload_is_out(monkeypatch):
+    """A payload carrying artwork is either sent before set_cover_upload()
+    returns or not at all."""
+    import threading
+
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lambda *a, **_k: APPLE_FOUND)
+    dp, factory = make_dp(cover_upload=True)
+    dp.update(track(), "Apple Music")
+    assert factory.last.updates[-1]["large_image"] == APPLE_FOUND["cover_url"]
+
+    in_update, release = threading.Event(), threading.Event()
+    rpc = factory.last
+    real_update = rpc.update
+
+    def slow_update(**kw):
+        in_update.set()
+        release.wait(5)
+        real_update(**kw)
+
+    rpc.update = slow_update
+    dp._last_update_time = 0  # force a refresh carrying the artwork
+    sender = threading.Thread(target=dp.update, args=(track(), "Apple Music"), daemon=True)
+    sender.start()
+    assert in_update.wait(5)
+    toggled = threading.Thread(target=dp.set_cover_upload, args=(False,), daemon=True)
+    toggled.start()
+    toggled.join(0.3)
+    assert toggled.is_alive()  # waits for the payload already being sent
+    release.set()
+    toggled.join(5)
+    sender.join(5)
+    rpc.update = real_update
+    dp.update(track(), "Apple Music")
+    assert factory.last.updates[-1]["large_image"] == "apple_music"
+
+
+# --- bounded artwork work (review finding E) ----------------------------------
+
+
+def _held_lookup(monkeypatch):
+    import threading
+
+    release = threading.Event()
+    calls = []
+
+    def lookup(*key, **_k):
+        calls.append(key)
+        release.wait(5)
+        return {}
+
+    monkeypatch.setattr(presence_mod, "lookup_itunes_catalog", lookup)
+    monkeypatch.setattr(presence_mod, "upload_cover_art", lambda b, **_k: None)
+    return release, calls
+
+
+def _wait(predicate, timeout=5.0):
+    deadline = presence_mod.time.monotonic() + timeout
+    while presence_mod.time.monotonic() < deadline:
+        if predicate():
+            return True
+        presence_mod.time.sleep(0.01)
+    return False
+
+
+def _media_threads():
+    import threading
+
+    return [t for t in threading.enumerate() if t.name == "presence-media" and t.is_alive()]
+
+
+def test_skipped_tracks_never_build_a_backlog(monkeypatch):
+    release, calls = _held_lookup(monkeypatch)
+    factory = RPCFactory()
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    dp.connect()
+    for i in range(200):
+        dp.update(track(title=f"Song {i}", cover=b"thumb%d" % i), "Apple Music")
+    assert _wait(lambda: len(calls) == 1)
+    with dp._media_lock:
+        assert dp._media_next[0][0][0] == "Song 199"  # only the newest waits
+        assert len(dp._media_pending) == 2  # the running job and the newest
+    release.set()
+    assert _wait(lambda: len(calls) == 2)
+    assert [key[0] for key in calls] == ["Song 0", "Song 199"]
+    dp.disconnect()
+
+
+def test_disconnect_stops_and_drains_the_worker(monkeypatch):
+    release, calls = _held_lookup(monkeypatch)
+    already = len(_media_threads())
+    factory = RPCFactory()
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    dp.connect()
+    dp.update(track(title="A", cover=b"a"), "Apple Music")
+    dp.update(track(title="B", cover=b"b"), "Apple Music")
+    assert _wait(lambda: len(calls) == 1)
+    dp.disconnect()
+    with dp._media_lock:
+        assert dp._media_next is None and not dp._media_pending
+    release.set()
+    assert _wait(lambda: len(_media_threads()) == already)  # the worker exits
+    assert [key[0] for key in calls] == ["A"]  # B never started
+    assert dp._catalog_cache == {}  # the in-flight result was discarded
+
+
+def test_a_job_that_waited_too_long_is_dropped(monkeypatch):
+    release, calls = _held_lookup(monkeypatch)
+    monkeypatch.setattr(DiscordPresence, "_MEDIA_JOB_TTL", 0.1)
+    factory = RPCFactory()
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=factory)
+    dp.connect()
+    dp.update(track(title="A", cover=b"a"), "Apple Music")
+    dp.update(track(title="B", cover=b"b"), "Apple Music")
+    assert _wait(lambda: len(calls) == 1)
+    presence_mod.time.sleep(0.3)
+    release.set()
+    assert _wait(lambda: not dp._media_pending)
+    assert [key[0] for key in calls] == ["A"]
+    dp.disconnect()
+
+
+def test_update_while_disconnected_resolves_nothing(monkeypatch):
+    runner = Deferred()
+    dp = DiscordPresence("123", cover_upload=True, rpc_factory=RPCFactory(), media_runner=runner)
+    with pytest.raises(DiscordConnectionError):
+        dp.update(track(cover=b"thumb"), "Apple Music")
+    assert runner.jobs == [] and not dp._media_pending
