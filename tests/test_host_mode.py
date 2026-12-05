@@ -14,6 +14,7 @@ nothing here needs Windows, a display, Discord or Spotify."""
 import os
 import signal
 import sys
+import threading
 import types
 
 import pytest
@@ -33,8 +34,11 @@ class FakeHost:
         self.boxes = []
         self.polls = 0
         self.poll_error = None  # exception raised by every get_now_playing()
-        self.run_hook = None  # (icon, setup) -> None; default: run setup, return
-        self.show_error = None  # exception raised when the icon is made visible
+        # Called on the setup thread once setup returns; default: the user
+        # picks Exit straight away.
+        self.on_ready = lambda icon: icon.stop()
+        self.show_error = None  # (image) -> exception to raise when shown, or None
+        self.loop_timeout = 2.0  # how long the fake message loop waits for stop()
         self.icon = None
 
     def record(self, event):
@@ -67,8 +71,9 @@ def _fake_modules(host):
 
         @visible.setter
         def visible(self, value):
-            if value and host.show_error is not None:
-                raise host.show_error
+            error = host.show_error(self.icon) if (value and host.show_error) else None
+            if error is not None:
+                raise error
             self._visible = value
             host.record("icon shown" if value else "icon hidden")
 
@@ -76,16 +81,32 @@ def _fake_modules(host):
             host.record("icon re-added")
 
         def run(self, setup=None):
+            # As pystray 0.19.5 does: setup runs on its own thread, an
+            # exception there only kills that thread, and the message loop
+            # keeps running until stop() is called.
             host.record("tray run")
-            if host.run_hook is not None:
-                host.run_hook(self, setup)
-            elif setup is not None:
-                setup(self)
-            else:
-                self.visible = True
+            self._stopped = threading.Event()
+
+            def setup_thread():
+                try:
+                    if setup is not None:
+                        setup(self)
+                    else:
+                        self.visible = True
+                except Exception:
+                    host.record("setup thread died")
+                    return
+                host.on_ready(self)
+
+            thread = threading.Thread(target=setup_thread, daemon=True)
+            thread.start()
+            if not self._stopped.wait(host.loop_timeout):
+                host.record("loop still running")  # an invisible live process
+            thread.join(5)
 
         def stop(self):
             host.record("tray stop")
+            self._stopped.set()
 
     pystray = types.ModuleType("pystray")
     pystray.Icon, pystray.Menu, pystray.MenuItem = Icon, Menu, MenuItem
@@ -176,6 +197,7 @@ def host(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main, "_msgbox", lambda text, *a, **kw: h.boxes.append(text))
     monkeypatch.setattr(main, "_load_tray_icon", lambda *a: "tray-image")
+    monkeypatch.setattr(main, "_fallback_tray_image", lambda: "fallback-image")
     monkeypatch.setattr(main, "_acquire_single_instance", lambda: True)
     monkeypatch.setattr(main, "_release_single_instance", lambda: h.record("mutex released"))
     monkeypatch.setattr(main, "_HAS_CONSOLE", False)
@@ -192,7 +214,7 @@ def host(monkeypatch, tmp_path):
         lambda cid, *a, **kw: h.record(("discord handler", cid)) or True,
     )
     monkeypatch.setattr(utils, "is_autostart_enabled", lambda: False)
-    monkeypatch.setattr(main, "_registered_discord_id", "", raising=False)
+    monkeypatch.setattr(main, "_registered_discord_id", "")
     h.cfg = cfg
     yield h
     sys.modules.pop("config", None)
@@ -219,3 +241,62 @@ def test_discord_handler_registered_once_when_config_exists(host, monkeypatch):
     _write_valid_config(host)
     assert _run_main(monkeypatch) == 0
     assert host.events.count(("discord handler", EMBEDDED_CLIENT_ID)) == 1
+
+
+def _assert_clean_teardown(host):
+    assert "loop still running" not in host.events
+    assert "listener stopped" in host.events
+    assert "presence disconnected" in host.events
+
+
+def test_tray_icon_load_failure_exits_through_teardown(host, monkeypatch):
+    # LoadImage failing inside pystray's setup thread, for any image.
+    host.show_error = lambda image: OSError("LoadImage failed")
+    _write_valid_config(host)
+    assert _run_main(monkeypatch) == 1
+    _assert_clean_teardown(host)
+    assert "tray stop" in host.events
+    assert any("will close" in box for box in host.boxes)
+
+
+def test_tray_falls_back_to_generated_icon(host, monkeypatch):
+    host.show_error = lambda image: OSError("bad ico") if image == "tray-image" else None
+    _write_valid_config(host)
+    assert _run_main(monkeypatch) == 0
+    assert host.icon.icon == "fallback-image"
+    assert not any("failed" in box for box in host.boxes)
+    _assert_clean_teardown(host)
+
+
+def test_unconfirmed_native_icon_exits_through_teardown(host, monkeypatch):
+    # Shell_NotifyIconW(NIM_ADD) failed and pystray discarded the result.
+    monkeypatch.setattr(main, "_native_tray_icon_present", lambda icon: False)
+    monkeypatch.setattr(main, "_TRAY_CONFIRM_ATTEMPTS", 3)
+    monkeypatch.setattr(main, "_TRAY_CONFIRM_INTERVAL_SEC", 0.01)
+    _write_valid_config(host)
+    assert _run_main(monkeypatch) == 1
+    assert host.events.count("icon re-added") == 3  # retried, as at a slow sign-in
+    _assert_clean_teardown(host)
+    assert any("will close" in box for box in host.boxes)
+
+
+def test_native_icon_that_appears_late_is_accepted(host, monkeypatch):
+    # Explorer not ready yet at sign-in: the add succeeds on a retry.
+    answers = iter([False, False, True])
+    monkeypatch.setattr(main, "_native_tray_icon_present", lambda _icon: next(answers))
+    monkeypatch.setattr(main, "_TRAY_CONFIRM_INTERVAL_SEC", 0.01)
+    _write_valid_config(host)
+    assert _run_main(monkeypatch) == 0
+    assert host.boxes == []
+    _assert_clean_teardown(host)
+
+
+def test_quitting_while_waiting_for_the_icon_is_not_a_failure(monkeypatch):
+    monkeypatch.setattr(main, "_TRAY_CONFIRM_INTERVAL_SEC", 0.01)
+    stop = threading.Event()
+    stop.set()
+    assert main._confirm_tray_icon(lambda: False, lambda: None, stop) is True
+
+
+def test_native_icon_check_never_fails_off_windows():
+    assert main._native_tray_icon_present(object()) is True

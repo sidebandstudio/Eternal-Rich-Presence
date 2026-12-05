@@ -254,7 +254,63 @@ def _load_tray_icon(path: str | None = None) -> "Image.Image":
             log.warning("Could not load tray icon from %s: %s", path, e)
     else:
         log.warning("Tray icon %s not found; using a generated icon", _TRAY_ICON)
+    return _fallback_tray_image()
+
+
+def _fallback_tray_image() -> "Image.Image":
+    from PIL import Image
+
     return Image.new("RGBA", (64, 64), (233, 69, 96, 255))
+
+
+# How long to keep retrying the notification-area icon before giving up:
+# 30 x 2 s covers Explorer coming up late at sign-in (autostart).
+_TRAY_CONFIRM_ATTEMPTS = 30
+_TRAY_CONFIRM_INTERVAL_SEC = 2.0
+
+
+def _native_tray_icon_present(icon) -> bool:
+    """Whether the shell really has our notification-area icon.
+
+    pystray 0.19.5 ignores Shell_NotifyIconW's result for NIM_ADD and marks
+    the icon visible anyway. NIM_MODIFY fails for an icon the shell doesn't
+    have, so it doubles as an existence check. Anything that stops the check
+    itself (another backend, changed pystray internals) counts as present:
+    the check must never turn a working tray into a startup failure."""
+    if os.name != "nt":
+        return True
+    try:
+        from pystray._util import win32
+
+        data = win32.NOTIFYICONDATAW(
+            cbSize=ctypes.sizeof(win32.NOTIFYICONDATAW),
+            hWnd=icon._hwnd,
+            hID=id(icon),
+            uFlags=win32.NIF_TIP,
+            szTip=_fit_tooltip(icon.title),
+        )
+        return bool(win32.Shell_NotifyIcon(win32.NIM_MODIFY, data))
+    except Exception as e:
+        log.debug("Tray icon check unavailable: %s", type(e).__name__)
+        return True
+
+
+def _confirm_tray_icon(is_present, re_add, stop_event: threading.Event) -> bool:
+    """Wait for the native icon to exist, re-adding it between checks.
+
+    NIM_ADD fails while Explorer is still starting and can time out on a busy
+    system, so a single failed check isn't fatal. Returns False only if the
+    icon never appeared; quitting during the wait isn't a startup failure."""
+    for _ in range(_TRAY_CONFIRM_ATTEMPTS):
+        if is_present():
+            return True
+        if stop_event.wait(_TRAY_CONFIRM_INTERVAL_SEC):
+            return True
+        try:
+            re_add()
+        except Exception as e:
+            log.debug("Tray icon re-add failed: %s", type(e).__name__)
+    return is_present()
 
 
 def _clean_text(text: str) -> str:
@@ -728,6 +784,7 @@ def run_host_mode() -> int:
     stop_event = threading.Event()
     paused = threading.Event()
     restart_requested = threading.Event()
+    tray_failed = threading.Event()
     setup_lock = threading.Lock()
     tray = None
 
@@ -804,6 +861,7 @@ def run_host_mode() -> int:
 
     signal.signal(signal.SIGINT, _sigint_handler)
 
+    tray_error = None
     try:
         import pystray
 
@@ -1135,28 +1193,62 @@ def run_host_mode() -> int:
             pystray.MenuItem("Exit", on_exit),
         )
 
+        def _tray_setup(icon):
+            # Runs on pystray's setup thread. An exception here never reaches
+            # the try around tray.run(), and pystray keeps the message loop
+            # (and our polling) alive with no icon: an invisible process that
+            # holds the single-instance mutex. Every failure therefore ends
+            # the loop explicitly so startup falls through to teardown.
+            try:
+                try:
+                    icon.visible = True
+                except Exception as e:
+                    log.warning(
+                        "Tray icon image rejected (%s); using the generated icon",
+                        type(e).__name__,
+                    )
+                    icon.icon = _fallback_tray_image()
+                    icon.visible = True
+                ok = _confirm_tray_icon(
+                    lambda: _native_tray_icon_present(icon),
+                    getattr(icon, "_show", lambda: None),
+                    stop_event,
+                )
+            except Exception:
+                log.exception("Tray icon could not be shown")
+                ok = False
+            if not ok:
+                tray_failed.set()
+                icon.stop()
+                return
+            log.info("System tray started")
+            if setup_completed:
+                _msgbox(
+                    "Setup is complete.\n\n"
+                    "EternalRichPresence is now running in your system tray.\n"
+                    "Right-click the tray icon any time for controls or troubleshooting.",
+                    "Setup Complete",
+                    info=True,
+                )
+
         tray = pystray.Icon(APP_NAME, icon_image, APP_NAME, menu)
-        log.info("System tray started")
         _refresh_tray_title()
-        if setup_completed:
-            _msgbox(
-                "Setup is complete.\n\n"
-                "EternalRichPresence is now running in your system tray.\n"
-                "Right-click the tray icon any time for controls or troubleshooting.",
-                "Setup Complete",
-                info=True,
-            )
-        tray.run()
+        tray.run(setup=_tray_setup)
+        if tray_failed.is_set():
+            tray_error = "The notification-area icon couldn't be shown."
     except Exception as e:
         log.exception("System tray failed")
+        tray_error = str(e)
+
+    if tray_error is not None:
         if not _HAS_CONSOLE:
             # The release exe has no console, so a console fallback left an
             # invisible process broadcasting presence that only Task Manager
             # could stop, while its mutex blocked every relaunch.
-            _msgbox(f"System tray failed to start:\n{e}\n\n{APP_NAME} will close.")
+            _msgbox(f"System tray failed to start:\n{tray_error}\n\n{APP_NAME} will close.")
         else:
             _msgbox(
-                f"System tray failed to start:\n{e}\n\n"
+                f"System tray failed to start:\n{tray_error}\n\n"
                 "Falling back to console mode (Ctrl+C to quit)."
             )
             try:
@@ -1178,7 +1270,7 @@ def run_host_mode() -> int:
         _release_single_instance()
         _restart_self()
 
-    return 0
+    return 1 if tray_error is not None else 0
 
 
 def _clear_presence() -> int:
