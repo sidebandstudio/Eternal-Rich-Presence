@@ -217,7 +217,7 @@ def test_rate_limit_pauses_polling_for_retry_after(fake_spotipy, monkeypatch):
 def test_retry_after_parsing_is_bounded():
     assert spotify_mod._retry_after_seconds({"Retry-After": "7"}) == 7
     assert spotify_mod._retry_after_seconds({"Retry-After": "999999"}) == 3600
-    assert spotify_mod._retry_after_seconds({"Retry-After": "-3"}) == 1
+    assert spotify_mod._retry_after_seconds({"Retry-After": "-3"}) == 30  # rejected
     assert spotify_mod._retry_after_seconds({"Retry-After": "Wed, 21 Oct"}) == 30
     assert spotify_mod._retry_after_seconds(None) == 30
 
@@ -457,3 +457,31 @@ def test_real_spotipy_server_error_reaches_the_log_as_status_and_type_only():
     for leak in ("MARKER-DIAG", "127.0.0.1", "/v1/search", "Traceback", "MARKER-TITLE?"):
         assert leak not in text
     assert all(not r.startswith(("spotipy", "urllib3", "requests")) for r in records)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("120", 120.0),
+        ("0", 1.0),
+        ("-5", 30.0),  # negative: rejected, default
+        ("nan", 30.0),
+        ("inf", 30.0),
+        ("1e400", 30.0),
+        ("soon", 30.0),
+        (None, 30.0),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 1.0),  # a date already past
+        ("Fri, 31 Dec 9999 23:59:59 GMT", 3600.0),  # capped
+    ],
+)
+def test_retry_after_parsing(value, expected):
+    headers = {} if value is None else {"Retry-After": value}
+    assert spotify_mod._retry_after_seconds(headers) == expected
+
+
+def test_retry_after_http_date_in_the_future():
+    import email.utils
+    import time as _time
+
+    when = email.utils.formatdate(_time.time() + 90, usegmt=True)
+    assert 85 <= spotify_mod._retry_after_seconds({"Retry-After": when}) <= 91

@@ -6,6 +6,9 @@
 # Free Software Foundation, either version 3 of the License, or (at your
 # option) any later version. See <https://www.gnu.org/licenses/> for details.
 
+import datetime
+import email.utils
+import math
 import os
 import re
 import tempfile
@@ -55,10 +58,24 @@ def _has_retry_after(headers) -> bool:
 
 
 def _retry_after_seconds(headers, default: float = 30.0, cap: float = 3600.0) -> float:
-    """Seconds to wait from a 429's Retry-After header (bounded)."""
+    """Seconds to wait from a Retry-After header: a number of seconds or an
+    HTTP date (bounded). A value that is missing, malformed, negative or not
+    finite gets ``default``; a date already past, the minimum."""
     try:
-        value = float(headers.get("Retry-After"))
-    except (AttributeError, TypeError, ValueError):
+        raw = str(headers.get("Retry-After")).strip()
+    except AttributeError:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return default
+        if when.tzinfo is None:  # RFC 9110 dates are GMT
+            when = when.replace(tzinfo=datetime.UTC)
+        value = max(0.0, (when - datetime.datetime.now(datetime.UTC)).total_seconds())
+    if not math.isfinite(value) or value < 0:
         return default
     return min(max(value, 1.0), cap)
 
