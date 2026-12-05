@@ -767,3 +767,141 @@ def test_payload_never_carries_buttons_with_a_join_secret(monkeypatch):
         kw = factory.last.updates[-1]
         assert kw["join"]
         assert "buttons" not in kw
+
+
+# --- handshake deadline (review finding 2), against the real pypresence -------
+
+
+def _fake_discord(monkeypatch, answer):
+    """Serve a Discord IPC Unix socket; ``answer(conn, frames)`` handles each
+    connection (``frames`` collects what the client sent)."""
+    import socket
+    import tempfile
+    import threading
+
+    if sys.platform == "win32":
+        pytest.skip("uses a Unix socket; Windows pipes need a live Discord")
+    pytest.importorskip("pypresence")
+    tmp = tempfile.mkdtemp(prefix="erp", dir="/tmp")  # short: AF_UNIX path limit
+    path = os.path.join(tmp, "discord-ipc-0")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(8)
+    held, frames = [], []
+
+    def accept_forever():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            held.append(conn)
+            threading.Thread(target=answer, args=(conn, frames), daemon=True).start()
+
+    threading.Thread(target=accept_forever, daemon=True).start()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", tmp)
+    return server, held, path, tmp, frames
+
+
+@pytest.fixture
+def silent_discord(monkeypatch):
+    """A Discord IPC socket that accepts connections and never answers."""
+    server, held, path, tmp, _ = _fake_discord(monkeypatch, lambda conn, frames: None)
+    yield
+    server.close()
+    for conn in held:
+        conn.close()
+    try:
+        os.remove(path)
+        os.rmdir(tmp)
+    except OSError:
+        pass
+
+
+def test_handshake_without_ready_gives_up_and_never_holds_the_lock(silent_discord, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(DiscordPresence, "_HANDSHAKE_TIMEOUT", 1.0, raising=False)
+    dp = DiscordPresence("123", cover_upload=False)
+    outcome = []
+
+    def connect():
+        try:
+            dp.connect()
+            outcome.append("connected")
+        except Exception as e:
+            outcome.append(type(e).__name__)
+
+    t = threading.Thread(target=connect, daemon=True)
+    t.start()
+    presence_mod.time.sleep(0.3)
+    # A tray action during the handshake must not wait for it.
+    cleared = threading.Thread(target=dp.clear, daemon=True)
+    cleared.start()
+    cleared.join(0.5)
+    assert not cleared.is_alive()
+    t.join(5)
+    # Before the fix pypresence waited for READY forever, holding the lock.
+    assert not t.is_alive()
+    assert outcome and outcome[0] != "connected"
+    assert not dp.is_connected
+
+
+@pytest.fixture
+def answering_discord(monkeypatch):
+    """A Discord IPC socket that completes the handshake and acks commands."""
+    import json
+    import struct
+
+    def recv_frame(conn):
+        header = b""
+        while len(header) < 8:
+            chunk = conn.recv(8 - len(header))
+            if not chunk:
+                return None
+            header += chunk
+        op, length = struct.unpack("<II", header)
+        body = b""
+        while len(body) < length:
+            body += conn.recv(length - len(body))
+        return op, json.loads(body)
+
+    def send_frame(conn, payload):
+        body = json.dumps(payload).encode()
+        conn.sendall(struct.pack("<II", 1, len(body)) + body)
+
+    def answer(conn, frames):
+        try:
+            if recv_frame(conn) is None:
+                return
+            send_frame(conn, {"cmd": "DISPATCH", "evt": "READY", "data": {"v": 1}})
+            while (frame := recv_frame(conn)) is not None:
+                frames.append(frame)
+                if frame[0] == 1:
+                    send_frame(conn, {"cmd": frame[1].get("cmd"), "evt": None, "data": {}})
+        except OSError:
+            pass
+
+    server, held, path, tmp, frames = _fake_discord(monkeypatch, answer)
+    yield frames
+    server.close()
+    for conn in held:
+        conn.close()
+    try:
+        os.remove(path)
+        os.rmdir(tmp)
+    except OSError:
+        pass
+
+
+def test_real_pypresence_connects_and_sends_a_listening_activity(answering_discord):
+    dp = DiscordPresence("123", cover_upload=False)
+    dp.connect()
+    assert dp.is_connected
+    dp.update(track(duration=200), "Spotify")
+    activity = answering_discord[-1][1]["args"]["activity"]
+    assert activity["type"] == 2 and activity["status_display_type"] == 2
+    assert activity["secrets"]["join"].startswith("eternalrp://")
+    assert "buttons" not in activity
+    dp.disconnect()
+    assert not dp.is_connected

@@ -6,7 +6,9 @@
 # Free Software Foundation, either version 3 of the License, or (at your
 # option) any later version. See <https://www.gnu.org/licenses/> for details.
 
+import asyncio
 import hashlib
+import inspect
 import os
 import queue
 import threading
@@ -89,6 +91,21 @@ def _public_links(track_url, artist_url) -> dict:
     }
 
 
+def _discard_rpc(rpc, *loops) -> None:
+    """Tear down a client whose handshake failed: close its transport while
+    its loop can still process that, then close the loops."""
+    writer = getattr(rpc, "sock_writer", None)
+    loop = getattr(rpc, "loop", None)
+    if writer is not None:
+        try:
+            writer.close()
+            if loop is not None and not loop.is_closed():
+                loop.run_until_complete(asyncio.sleep(0))
+        except Exception as e:
+            log.debug("Closing RPC transport: %s", type(e).__name__)
+    _close_loops(*loops, loop)
+
+
 class DiscordConnectionError(RuntimeError):
     """Raised when Discord RPC needs to be reconnected."""
 
@@ -102,6 +119,10 @@ class DiscordPresence:
     """
 
     _REFRESH_INTERVAL = 30
+    # pypresence bounds opening the pipe and each reply, but not the wait
+    # for READY: a pipe that never answers held connect() (and the lock
+    # every tray action needs) forever.
+    _HANDSHAKE_TIMEOUT = 10.0
     _SEEK_THRESHOLD = 5
     _UPLOAD_RETRY_INTERVAL = 60
     # litterbox uploads expire after 24h; refresh comfortably before that
@@ -195,23 +216,39 @@ class DiscordPresence:
         with self._lock:
             if self._rpc is not None:
                 return
-            # Publish the handle only after the handshake succeeds, so a failed
-            # connect never leaves a half-initialized client behind.
-            rpc = self._make_rpc()
-            init_loop = getattr(rpc, "loop", None)
-            try:
-                rpc.connect()
-            except Exception:
-                _close_loops(init_loop, getattr(rpc, "loop", None))
-                raise
-            if getattr(rpc, "loop", None) is not init_loop:
-                _close_loops(init_loop)
+        # The handshake runs outside the lock, so Pause/Clear from the tray
+        # never wait on it, and the handle is published only after it
+        # succeeds: a failed connect never leaves a half-initialized client.
+        rpc = self._make_rpc()
+        init_loop = getattr(rpc, "loop", None)
+        try:
+            self._handshake(rpc)
+        except Exception:
+            _discard_rpc(rpc, init_loop)
+            raise
+        if getattr(rpc, "loop", None) is not init_loop:
+            _close_loops(init_loop)
+        with self._lock:
+            if self._rpc is not None:
+                # Another thread connected meanwhile; keep that one.
+                _discard_rpc(rpc)
+                return
             self._rpc = rpc
             self._cleared = True
             # Discord dropped the activity along with the old connection, so
             # the debounce caches no longer reflect its state: force a resend.
             self._reset_send_state()
             log.debug("RPC handshake complete")
+
+    def _handshake(self, rpc) -> None:
+        """pypresence's Presence.connect(), with the whole handshake (open,
+        send, wait for READY) under one deadline."""
+        handshake = getattr(rpc, "handshake", None)
+        if not inspect.iscoroutinefunction(handshake) or not hasattr(rpc, "update_event_loop"):
+            rpc.connect()  # not pypresence (test fakes): its own connect()
+            return
+        rpc.update_event_loop(asyncio.new_event_loop())
+        rpc.loop.run_until_complete(asyncio.wait_for(handshake(), self._HANDSHAKE_TIMEOUT))
 
     def _reset_send_state(self):
         self._last_track_key = None
