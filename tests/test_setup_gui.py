@@ -106,7 +106,8 @@ def test_quote_laden_values_validate_and_round_trip(tmp_path):
     assert back["SPOTIFY_CLIENT_SECRET"] == nasty
 
 
+@pytest.mark.allow_side_effects("subprocess")
 def test_module_imports_without_tkinter():
     code = "import sys; sys.modules['tkinter'] = None; import setup_gui"
-    result = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True)
+    result = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stderr.decode()

@@ -14,7 +14,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import logger  # noqa: E402
-from app_info import APP_NAME, app_root  # noqa: E402
+from app_info import APP_NAME  # noqa: E402
 
 
 def test_log_dir_prefers_localappdata(monkeypatch, tmp_path):
@@ -24,11 +24,13 @@ def test_log_dir_prefers_localappdata(monkeypatch, tmp_path):
 
 
 def test_log_dir_without_localappdata_is_never_relative(monkeypatch, tmp_path):
+    app_dir = str(tmp_path / "app")  # stands in for the checkout
+    monkeypatch.setattr(logger, "app_root", lambda: app_dir)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     monkeypatch.chdir(tmp_path)
     out = logger._log_dir()
     assert os.path.isabs(out)
-    assert out == app_root()
+    assert out == app_dir
     assert not (tmp_path / APP_NAME).exists()
 
 
@@ -36,4 +38,6 @@ def test_log_dir_skips_unwritable_localappdata(monkeypatch, tmp_path):
     blocker = tmp_path / "file-not-dir"
     blocker.write_text("x")
     monkeypatch.setenv("LOCALAPPDATA", str(blocker))
-    assert logger._log_dir() == app_root()
+    app_dir = str(tmp_path / "app")
+    monkeypatch.setattr(logger, "app_root", lambda: app_dir)
+    assert logger._log_dir() == app_dir

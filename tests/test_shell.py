@@ -231,7 +231,8 @@ def erp_records():
 
 
 def test_listen_along_failure_cannot_forge_log_lines(monkeypatch, erp_records):
-    monkeypatch.setattr(main, "_build_spotify_provider", lambda: None)
+    monkeypatch.setattr(main, "_msgbox", lambda *a, **kw: None)
+    monkeypatch.setattr(main, "_build_spotify_provider", lambda **kw: None)
     monkeypatch.setattr(main, "_open_apple_music_search", lambda *_a: False)
     forged = "Song\n2026-12-04 10:00:00  INFO     erp.main  Forged entry"
     link = "eternalrp://sync?track=" + urllib.parse.quote(forged) + "&artist=A%0D%0AB&pos=1"
@@ -242,7 +243,8 @@ def test_listen_along_failure_cannot_forge_log_lines(monkeypatch, erp_records):
         assert "\n" not in line and "\r" not in line, line
 
 
-def test_msgbox_escapes_control_characters(erp_records):
+def test_msgbox_escapes_control_characters(erp_records, monkeypatch):
+    monkeypatch.setenv("ETERNALRP_HEADLESS", "1")  # logged only, never shown
     main._msgbox("line one\nline two three\x1b[31m", info=True)
     logged = [r.getMessage() for r in erp_records if r.getMessage().startswith("MSGBOX")]
     assert logged == ["MSGBOX: line one\\nline two\\u2028three\\x1b[31m"]

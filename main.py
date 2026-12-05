@@ -68,6 +68,7 @@ log = get_logger("erp.main")
 # _MEIPASS when frozen and in the repo when run from source.
 _TRAY_ICON = os.path.join("assets", "tray.png")
 _OWN_CONSOLE_ENV = "ETERNALRP_OWN_CONSOLE"
+_HEADLESS_ENV = "ETERNALRP_HEADLESS"
 POLL_INTERVAL_SEC = 5
 IDLE_POLL_INTERVAL_SEC = 20
 _IDLE_POLLS_BEFORE_BACKOFF = 24  # ≈2 minutes at the base cadence
@@ -87,7 +88,10 @@ Options:
   --version          Print the app version
   --help             Show this help
 
-Run with no arguments to start the tray app."""
+Run with no arguments to start the tray app.
+
+Testing aid: set ETERNALRP_HEADLESS=1 to run without message boxes (their
+text goes to the log), a console window, registry writes or a browser."""
 
 _KNOWN_FLAGS = {
     "--setup",
@@ -239,6 +243,20 @@ def _log_title(text: str) -> str:
     return text if len(text) <= _LOG_TITLE_MAX else text[: _LOG_TITLE_MAX - 1] + "…"
 
 
+def _headless() -> bool:
+    """ETERNALRP_HEADLESS=1, a testing aid for running main.py as a real
+    process: message boxes are only logged, nothing respawns in a console,
+    the registry is never written and no browser opens."""
+    return os.environ.get(_HEADLESS_ENV) == "1"
+
+
+def _registry_writes_allowed(what: str) -> bool:
+    if _headless():
+        log.info("Headless: skipped %s", what)
+        return False
+    return True
+
+
 def _msgbox(
     text: str, title: str = APP_NAME, info: bool = False, log_text: str | None = None
 ) -> None:
@@ -251,6 +269,8 @@ def _msgbox(
         log.info("MSGBOX: %s", logged)
     else:
         log.error("MSGBOX: %s", logged)
+    if _headless():
+        return
     try:
         MB_SETFOREGROUND = 0x00010000
         MB_TASKMODAL = 0x00002000
@@ -421,6 +441,9 @@ def _open_apple_music_search(track_name: str, artist_name: str) -> bool:
         return False
 
     search_url = "https://music.apple.com/search?term=" + urllib.parse.quote(search_query, safe="")
+    if _headless():
+        log.info("Headless: skipped opening an Apple Music search")
+        return True
     try:
         opened = webbrowser.open(search_url)
         # Fixed messages: the URL carries the track from a join link.
@@ -512,11 +535,13 @@ def _print_debug_paths() -> None:
     _say(f"app_dir={_app_dir}\nconfig={_config_path()}\nlog={get_log_path()}")
 
 
-def _should_spawn_new_console(args: list[str]) -> bool:
-    """When launched from `python main.py`, move into a dedicated console window."""
-    if os.name != "nt" or getattr(sys, "frozen", False):
+def _should_spawn_new_console(args: list[str], os_name: str = os.name) -> bool:
+    """When launched from `python main.py`, move into a dedicated console window.
+
+    ``os_name`` lets the test guard ask what Windows would decide."""
+    if os_name != "nt" or getattr(sys, "frozen", False):
         return False
-    if os.environ.get(_OWN_CONSOLE_ENV) == "1":
+    if os.environ.get(_OWN_CONSOLE_ENV) == "1" or _headless():
         return False
     return not args
 
@@ -551,6 +576,8 @@ def _register_link_handlers(cid: str, silent: bool = True) -> bool:
     never touch the registry. Host mode doing it on every start also heals
     the handlers after the exe is moved. ``cid`` must already be validated,
     because it becomes part of a registry key path."""
+    if not _registry_writes_allowed("registering the Listen Along links"):
+        return False
     try:
         from utils import register_discord_launch, register_uri_scheme
 
@@ -714,7 +741,7 @@ def run_host_mode() -> int:
         # Same self-heal as the protocol handlers: after the exe is moved or
         # renamed, the Run entry still pointed at the old path and sign-in
         # silently started nothing. Only an existing entry is rewritten.
-        if is_autostart_enabled():
+        if is_autostart_enabled() and _registry_writes_allowed("refreshing autostart"):
             set_autostart(True)
     except Exception as e:
         log.debug("Autostart refresh skipped: %s", e)
@@ -1079,7 +1106,9 @@ def run_host_mode() -> int:
             try:
                 from utils import unregister_protocols
 
-                ok = unregister_protocols(CLIENT_ID)
+                ok = _registry_writes_allowed("removing the links") and unregister_protocols(
+                    CLIENT_ID
+                )
                 _msgbox(
                     "Listen Along link handlers were removed for this Windows account."
                     if ok
@@ -1099,7 +1128,7 @@ def run_host_mode() -> int:
             from utils import is_autostart_enabled, set_autostart
 
             target = not is_autostart_enabled()
-            if set_autostart(target):
+            if _registry_writes_allowed("changing autostart") and set_autostart(target):
                 log.info("Start with Windows %s", "enabled" if target else "disabled")
             else:
                 _msgbox("Couldn't update 'Start with Windows'. Check the log for details.")
@@ -1421,7 +1450,9 @@ def main() -> int:
     if "--unregister-uri" in args:
         from utils import unregister_protocols
 
-        ok = unregister_protocols(_configured_client_id() or EMBEDDED_CLIENT_ID)
+        ok = _registry_writes_allowed("removing the links") and unregister_protocols(
+            _configured_client_id() or EMBEDDED_CLIENT_ID
+        )
         msg = (
             "Listen Along link handlers were removed for this Windows account."
             if ok

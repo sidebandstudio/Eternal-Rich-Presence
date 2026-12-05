@@ -223,6 +223,9 @@ def host(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_acquire_single_instance", lambda: True)
     monkeypatch.setattr(main, "_release_single_instance", lambda: h.record("mutex released"))
     monkeypatch.setattr(main, "_HAS_CONSOLE", False)
+    # As if already in its own console: on Windows `python main.py` with no
+    # arguments otherwise respawns itself as a real, separate app.
+    monkeypatch.setenv("ETERNALRP_OWN_CONSOLE", "1")
     monkeypatch.setattr(main, "POLL_INTERVAL_SEC", 0.01)
     monkeypatch.setattr(main, "IDLE_POLL_INTERVAL_SEC", 0.01)
     monkeypatch.setattr(signal, "signal", lambda *a: None)
@@ -427,10 +430,12 @@ def test_logged_titles_are_capped(host, monkeypatch, log_text):
     assert "T" * 81 not in log_text()
 
 
+@pytest.mark.allow_side_effects("subprocess")
 def test_real_process_link_launch_ignores_smuggled_flags(tmp_path):
     """main.py as a real process with real argv: the listener runs for real
-    (Spotify unconfigured, browser stubbed via $BROWSER), the smuggled flag is
-    never honored and the link never reaches the log."""
+    (Spotify unconfigured), the smuggled flag is never honored and the link
+    never reaches the log. Headless, so no browser, message box or registry
+    write happens on the machine running the tests."""
     import subprocess
 
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -439,7 +444,7 @@ def test_real_process_link_launch_ignores_smuggled_flags(tmp_path):
     env = {
         **os.environ,
         "LOCALAPPDATA": str(tmp_path),  # the log lands here
-        "BROWSER": "true",  # webbrowser runs `true <url>` instead of a browser
+        "ETERNALRP_HEADLESS": "1",
     }
     result = subprocess.run(
         [sys.executable, os.path.join(repo, "main.py"), SECRET, "--unregister-uri"],
@@ -450,7 +455,7 @@ def test_real_process_link_launch_ignores_smuggled_flags(tmp_path):
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     text = (tmp_path / "EternalRichPresence" / "eternalrp.log").read_text(encoding="utf-8")
     assert "Ignoring 1 extra argument(s) after a link" in text
-    assert "Opened an Apple Music search" in text
+    assert "Headless: skipped opening an Apple Music search" in text
     assert "handlers were removed" not in text
     _assert_secret_not_logged(text)
 
@@ -695,3 +700,48 @@ def test_late_icon_is_re_added_before_startup_is_reported(host, monkeypatch, log
     last_re_add = len(events) - 1 - events[::-1].index("icon re-added")
     assert last_re_add < events.index("ready")
     assert "System tray started" in log_text()
+
+
+# --- ETERNALRP_HEADLESS: a real process that shows and writes nothing --------
+
+
+@pytest.mark.allow_side_effects("console")
+def test_headless_never_respawns_in_a_console(monkeypatch):
+    assert main._should_spawn_new_console([], os_name="nt") is True
+    monkeypatch.setenv("ETERNALRP_HEADLESS", "1")
+    assert main._should_spawn_new_console([], os_name="nt") is False
+
+
+def test_headless_host_mode_writes_no_registry(host, monkeypatch):
+    monkeypatch.setenv("ETERNALRP_HEADLESS", "1")
+    monkeypatch.setattr(utils, "is_autostart_enabled", lambda: True)
+    monkeypatch.setattr(utils, "set_autostart", lambda on: host.record("autostart") or True)
+
+    def toggle_autostart_then_exit(icon):
+        _click(icon, "Settings", "Start with Windows")
+        _click(icon, "Dev", "Remove Listen Along Links")
+        icon.stop()
+
+    host.on_ready = toggle_autostart_then_exit
+    _write_valid_config(host)
+    assert _run_main(monkeypatch) == 0
+    assert _registry_writes(host) == []
+    assert "autostart" not in host.events and "unregistered" not in host.events
+
+
+@pytest.mark.parametrize("flag", ["--register-uri", "--unregister-uri"])
+def test_headless_registry_flags_write_nothing(host, monkeypatch, flag):
+    monkeypatch.setenv("ETERNALRP_HEADLESS", "1")
+    _write_valid_config(host)
+    _run_main(monkeypatch, flag)
+    assert _registry_writes(host) == [] and "unregistered" not in host.events
+
+
+def test_headless_message_box_is_logged_not_shown(monkeypatch, log_text):
+    monkeypatch.setenv("ETERNALRP_HEADLESS", "1")
+    main._msgbox("Something happened", info=True)  # MessageBoxW would fail the test
+    assert "MSGBOX: Something happened" in log_text()
+
+
+def test_help_mentions_the_headless_switch():
+    assert "ETERNALRP_HEADLESS=1" in main._USAGE
