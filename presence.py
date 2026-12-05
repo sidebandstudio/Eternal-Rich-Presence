@@ -299,8 +299,9 @@ class DiscordPresence:
         if attempt["published"]:
             return
         error = attempt["error"]
-        if isinstance(error, (TimeoutError, DiscordConnectionError)):
-            raise error  # our own text, or asyncio's empty timeout
+        if isinstance(error, (OSError, DiscordConnectionError)):
+            # Local failures (no pipe, a timeout) and our own text.
+            raise error
         if error is not None:
             # pypresence's handshake errors carry Discord's message.
             raise DiscordConnectionError(
