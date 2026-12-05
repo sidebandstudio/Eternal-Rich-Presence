@@ -9,19 +9,28 @@ from __future__ import annotations
 
 import struct
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 import pytest
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
-ICO_SIZES = {16, 20, 24, 32, 40, 48, 64, 128, 256}
+ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
 
 def png_header(data: bytes) -> tuple[int, int, int, int]:
-    """(width, height, bit depth, colour type) from a PNG's IHDR chunk."""
+    """(width, height, bit depth, colour type) of a complete, uncorrupted PNG."""
     assert data[:8] == PNG_SIG, "not a PNG"
-    assert data[12:16] == b"IHDR"
+    pos, kinds = 8, []
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos : pos + 4])
+        kind, body = data[pos + 4 : pos + 8], data[pos + 8 : pos + 8 + length]
+        (crc,) = struct.unpack(">I", data[pos + 8 + length : pos + 12 + length].ljust(4, b"\0"))
+        assert len(body) == length and zlib.crc32(kind + body) == crc, "truncated or corrupt chunk"
+        kinds.append(kind)
+        pos += 12 + length
+    assert kinds[0] == b"IHDR" and kinds[-1] == b"IEND" and pos == len(data), "incomplete PNG"
     return struct.unpack(">IIBB", data[16:26])
 
 
@@ -40,22 +49,23 @@ def test_png_is_rgba_at_the_expected_size(name, size):
     assert (depth, colour) == (8, 6), "expected 8-bit RGBA"
 
 
-def test_ico_frames_are_rgba_pngs_at_every_size():
+def test_ico_has_exactly_the_nine_square_rgba_frames():
     data = (ASSETS / "icon.ico").read_bytes()
     reserved, kind, count = struct.unpack("<HHH", data[:6])
     assert (reserved, kind) == (0, 1), "not an ICO"
-    seen = set()
+    sizes = []
     for i in range(count):
-        width, height, _, _, _, _, length, offset = struct.unpack(
+        width, height, _, _, _, bits, length, offset = struct.unpack(
             "<BBBBHHII", data[6 + 16 * i : 22 + 16 * i]
         )
         size = (width or 256, height or 256)
+        assert bits == 32, f"frame {size} advertises {bits} bpp"
         assert length > 0 and offset + length <= len(data), f"frame {size} is out of bounds"
         frame_w, frame_h, depth, colour = png_header(data[offset : offset + length])
         assert (frame_w, frame_h) == size, "directory entry and frame disagree"
         assert (depth, colour) == (8, 6), f"frame {size} is not 8-bit RGBA"
-        seen.add(size[0])
-    assert seen == ICO_SIZES
+        sizes.append(size)
+    assert sorted(sizes) == [(n, n) for n in ICO_SIZES], "wrong, missing or duplicate frames"
 
 
 @pytest.mark.parametrize("name", ["logo.svg", "logo-small.svg"])
