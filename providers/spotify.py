@@ -10,6 +10,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 
 from app_info import APP_NAME, DEFAULT_SPOTIFY_REDIRECT_URI
 from logger import get_logger
@@ -35,10 +36,25 @@ def _image_url(album_info: dict) -> str | None:
     return url if isinstance(url, str) and url.startswith("https://") else None
 
 
+def _retry_after_seconds(headers, default: float = 30.0, cap: float = 3600.0) -> float:
+    """Seconds to wait from a 429's Retry-After header (bounded)."""
+    try:
+        value = float(headers.get("Retry-After"))
+    except (AttributeError, TypeError, ValueError):
+        return default
+    return min(max(value, 1.0), cap)
+
+
 def _spotify_url(obj: dict) -> str | None:
     urls = obj.get("external_urls")
     url = urls.get("spotify") if isinstance(urls, dict) else None
     return url if isinstance(url, str) and url.startswith("https://") else None
+
+
+def _is_expired_grant(exc: Exception) -> bool:
+    """spotipy's SpotifyOauthError for a refresh token Spotify no longer
+    accepts (expired after six months, or revoked by the user)."""
+    return getattr(exc, "error", None) == "invalid_grant"
 
 
 class SpotifyProvider(BaseProvider):
@@ -57,12 +73,23 @@ class SpotifyProvider(BaseProvider):
         self._client_secret = client_secret
         self._redirect_uri = redirect_uri
         self._sp = None
+        self._auth = None
+        self._auth_thread: threading.Thread | None = None
+        self._auth_lock = threading.Lock()
+        self._rate_limited_until = 0.0
         self.last_error: str | None = None
         self._init_client()
 
     # Bound spotipy's transport so a flaky network or a 429 storm can't stall
-    # the shared poll thread for long stretches.
-    _CLIENT_KW = {"requests_timeout": 10, "retries": 1, "status_retries": 1}
+    # the shared poll thread for long stretches. 429 and 503 are left out of
+    # the retried statuses: urllib3 sleeps for the whole Retry-After (Spotify
+    # sends minutes to hours) inside the call; get_now_playing backs off.
+    _CLIENT_KW = {
+        "requests_timeout": 10,
+        "retries": 1,
+        "status_retries": 1,
+        "status_forcelist": (500, 502, 504),
+    }
 
     @property
     def name(self) -> str:
@@ -101,31 +128,77 @@ class SpotifyProvider(BaseProvider):
                 cache_handler=CacheFileHandler(cache_path=self._token_cache_path()),
                 open_browser=True,
             )
-            cached = None
+            self._auth = auth
+            usable = offline = False
             try:
-                cached = auth.validate_token(auth.cache_handler.get_cached_token())
+                usable = bool(auth.validate_token(auth.cache_handler.get_cached_token()))
             except Exception as e:
                 log.debug("Spotify cached-token validation failed: %s", e)
-            if cached:
+                if _is_expired_grant(e):
+                    self._discard_token()
+                else:
+                    # The refresh failed for a network reason (offline at
+                    # boot). The token still works once the network is back;
+                    # spotipy refreshes it on the next call, so don't open a
+                    # sign-in page for it.
+                    offline = True
+            if usable or offline:
                 self._sp = spotipy.Spotify(auth_manager=auth, **self._CLIENT_KW)
                 self.last_error = None
                 log.debug("Spotify client initialized from cached token")
                 return
-            # No usable token yet. The interactive browser flow blocks until
-            # the user finishes it, so never run it on the caller's thread
-            # (the poll loop would freeze and take Apple Music down with it) —
-            # authorize on a daemon worker and come online when it completes.
-            self.last_error = "auth_pending"
-            threading.Thread(
-                target=self._interactive_auth,
-                args=(auth,),
-                daemon=True,
-                name="spotify-oauth",
-            ).start()
+            self._start_interactive_auth()
         except Exception as e:
             self._sp = None
             self.last_error = "init_failed"
             log.warning("Spotify init failed: %s", e)
+
+    def _start_interactive_auth(self):
+        """Run the browser sign-in once, on a daemon worker.
+
+        The flow blocks until the user finishes it, so it must never run on
+        the caller's thread (the poll loop would freeze and take Apple Music
+        down with it); the provider comes online when it completes.
+        """
+        with self._auth_lock:
+            self.last_error = "auth_pending"
+            if self._auth_thread is not None and self._auth_thread.is_alive():
+                return
+            self._auth_thread = threading.Thread(
+                target=self._interactive_auth,
+                args=(self._auth,),
+                daemon=True,
+                name="spotify-oauth",
+            )
+            self._auth_thread.start()
+
+    def _discard_token(self):
+        try:
+            os.remove(self._auth.cache_handler.cache_path)
+        except (AttributeError, OSError) as e:
+            log.debug("Spotify token cache not removed: %s", e)
+
+    def _handle_api_error(self, e: Exception) -> bool:
+        """Handle the Spotify errors that need more than a log line.
+
+        Returns True when ``e`` was a rate limit (Spotify polling pauses for
+        Retry-After) or an expired sign-in (the token is discarded and the
+        browser sign-in starts again), False for anything else.
+        """
+        if getattr(e, "http_status", None) == 429:
+            wait = _retry_after_seconds(getattr(e, "headers", None))
+            self._rate_limited_until = time.monotonic() + wait
+            log.warning("Spotify rate limit reached; pausing Spotify for %d s", wait)
+            return True
+        if _is_expired_grant(e):
+            # Spotify refresh tokens expire six months after sign-in; retrying
+            # the refresh never succeeds, so sign in again.
+            log.warning("Spotify sign-in expired; please sign in again in your browser")
+            self._sp = None
+            self._discard_token()
+            self._start_interactive_auth()
+            return True
+        return False
 
     def _interactive_auth(self, auth):
         try:
@@ -144,12 +217,13 @@ class SpotifyProvider(BaseProvider):
             log.warning("Spotify interactive authorization failed: %s", e)
 
     def get_now_playing(self) -> TrackInfo | None:
-        if self._sp is None:
+        if self._sp is None or time.monotonic() < self._rate_limited_until:
             return None
         try:
             return self._track_from_playback(self._sp.current_playback())
         except Exception as e:
-            log.debug("Spotify get_now_playing: %s", e)
+            if not self._handle_api_error(e):
+                log.debug("Spotify get_now_playing: %s", e)
             return None
 
     @staticmethod
@@ -221,6 +295,9 @@ class SpotifyProvider(BaseProvider):
             try:
                 self._sp.start_playback(**playback_kw)
             except Exception as e:
+                if self._handle_api_error(e):
+                    self.last_error = "init_failed" if self._sp is None else "server_error"
+                    return False
                 code = getattr(e, "http_status", None)
                 reason = getattr(e, "msg", str(e))
                 if code == 404:
@@ -249,6 +326,9 @@ class SpotifyProvider(BaseProvider):
             )
             return True
         except Exception as e:
+            if self._handle_api_error(e):
+                self.last_error = "init_failed" if self._sp is None else "server_error"
+                return False
             log.warning("search_and_play failed: %s", e, exc_info=True)
             self.last_error = "unexpected_error"
             return False
