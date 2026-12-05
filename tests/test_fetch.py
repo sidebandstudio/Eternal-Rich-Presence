@@ -203,11 +203,13 @@ def test_upload_gives_up_at_its_deadline_and_honours_the_gate(server, monkeypatc
 def test_stalled_name_resolution_cannot_outlive_the_deadline(monkeypatch, server):
     """Never reaches the machine's resolver: the stalled lookups end with a
     synthetic failure, and the last request gets a synthetic address."""
-    release = threading.Event()
+    release, both_stalled = threading.Event(), threading.Event()
     calls = []
 
     def stalled(host, *args, **kwargs):
         calls.append(host)
+        if len(calls) == 2:
+            both_stalled.set()
         release.wait(10)
         raise socket.gaierror(socket.EAI_NONAME, "synthetic: no such name")
 
@@ -215,13 +217,16 @@ def test_stalled_name_resolution_cannot_outlive_the_deadline(monkeypatch, server
     try:
         started = time.monotonic()
         with pytest.raises(TimeoutError):
-            utils._fetch(urllib.request.Request("http://artwork.invalid/x"), 0.3, 1024)
+            utils._fetch(urllib.request.Request("http://artwork.invalid/x"), 1.0, 1024)
         # Before the fix this waited for the resolver (10 s here).
-        assert time.monotonic() - started < 0.3 + SLACK
+        assert time.monotonic() - started < 1.0 + SLACK
         # Stuck resolutions hold their slots; later requests fail at once
         # instead of starting more threads.
         with pytest.raises(TimeoutError):
-            utils._fetch(urllib.request.Request("http://artwork.invalid/y"), 0.3, 1024)
+            utils._fetch(urllib.request.Request("http://artwork.invalid/y"), 1.0, 1024)
+        # Both helpers are inside the stalled lookup (they start on their
+        # own threads, which a loaded machine may schedule late).
+        assert both_stalled.wait(SLACK)
         resolvers = [t for t in threading.enumerate() if t.name == "erp-resolve"]
         with pytest.raises(TimeoutError, match="stalled"):
             utils._fetch(urllib.request.Request("http://artwork.invalid/z"), 5.0, 1024)
@@ -304,6 +309,10 @@ def test_loopback_requests_bypass_a_system_proxy(server, monkeypatch):
     set; the suite's NO_PROXY=* keeps loopback tests off any proxy."""
     proxies = {"http": "http://localhost:9", "https": "http://localhost:9"}
     monkeypatch.setattr(urllib.request, "getproxies", lambda: proxies)
+    # The system's own bypass list (macOS, Windows) exempts nothing here, so
+    # a machine that already exempts loopback can't mask a missing NO_PROXY.
+    for name in ("proxy_bypass_macosx_sysconf", "proxy_bypass_registry"):
+        monkeypatch.setattr(urllib.request, name, lambda host: False, raising=False)
     s = server(ok(b"direct"))
     assert utils._fetch(urllib.request.Request(s.url()), 5.0, 1024) == b"direct"
     assert s.requests  # reached the server itself, not the proxy
@@ -357,13 +366,17 @@ def test_watchdog_fires_at_the_deadline_and_not_before(fake_timer, monkeypatch):
             assert b.recv(64) == b"still usable"
             now[0] = 1001.0
             assert guard.remaining() == 0  # due exactly at the deadline
-            fired = time.perf_counter()
+            b.settimeout(1.0)  # the probe's bound, from the moment of firing
             timer.fire()
-            # Firing only aborts sockets: microseconds; a delayed abort shows.
-            assert time.perf_counter() - fired < 1.0
             assert guard.expired
-            with pytest.raises(OSError):
-                a.sendall(b"x" * 65536 * 8)  # aborted: the socket is shut
+            # The peer sees the connection end at once: EOF from the
+            # shutdown, or a reset where the abort also closes (Windows).
+            try:
+                assert b.recv(64) == b""
+            except ConnectionResetError:
+                pass
+            except TimeoutError:
+                pytest.fail("the socket was not shut down when the watchdog fired")
         assert timer.cancelled
     finally:
         a.close()
