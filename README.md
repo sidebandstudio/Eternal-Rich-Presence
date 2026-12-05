@@ -98,9 +98,9 @@ This is everything the app sends, to whom, when, and how to turn it off. There i
 - Turn off: don't click Join or open the link.
 
 **The log, kept on your PC.**
-- Where: `%LOCALAPPDATA%\EternalRichPresence\eternalrp.log`. Only if that folder can't be used, the log goes next to the exe instead, and if that fails, to your temp folder. Next to the exe it is in whatever folder you keep the exe in, so if that folder syncs to OneDrive or another cloud service, the log syncs too.
+- Where: `%LOCALAPPDATA%\EternalRichPresence\eternalrp.log`. Only if that folder can't be used, the log goes next to the exe instead, and if that fails, to `%TEMP%\EternalRichPresence\eternalrp.log`. If the log file can't be opened in the chosen folder, it goes to `%TEMP%\eternalrp.log` as a last resort. Next to the exe it is in whatever folder you keep the exe in, so if that folder syncs to OneDrive or another cloud service, the log syncs too.
 - What: the songs you played, the titles of songs you joined, and file paths that include your Windows user name. Join links, join secrets and anything about the people who ask to join you are deliberately left out, as are your Spotify credentials and sign-in token, and the request addresses and error text of the services the app talks to.
-- Size: it rotates at 2 MB and keeps three old copies (one in the temp-folder fallback).
+- Size: the log rotates at 2 MB. In `%LOCALAPPDATA%\EternalRichPresence`, next to the exe and in `%TEMP%\EternalRichPresence` it keeps 3 old copies; as `%TEMP%\eternalrp.log`, the last resort, it keeps 1.
 - The app never sends it anywhere. If it ended up next to the exe in a folder that syncs to the cloud, your sync service uploads it like any other file there.
 
 <a id="quick-start-prebuilt"></a>

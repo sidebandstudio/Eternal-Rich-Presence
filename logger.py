@@ -53,6 +53,12 @@ def _log_dir() -> str:
 LOG_DIR = _log_dir()
 LOG_PATH = os.path.join(LOG_DIR, "eternalrp.log")
 
+# Rotation, as the README's privacy section states it (tests/test_docs.py
+# checks the two agree).
+_LOG_MAX_BYTES = 2 * 1024 * 1024
+_LOG_BACKUPS = 3  # in whichever of _log_dir()'s folders the log is in
+_FALLBACK_LOG_BACKUPS = 1  # eternalrp.log directly in the temp folder
+
 _fmt = logging.Formatter(
     "%(asctime)s  %(levelname)-7s  %(name)s  %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
@@ -72,8 +78,8 @@ def _configure_base_logger() -> logging.Logger:
     try:
         fh = RotatingFileHandler(
             LOG_PATH,
-            maxBytes=2 * 1024 * 1024,
-            backupCount=3,
+            maxBytes=_LOG_MAX_BYTES,
+            backupCount=_LOG_BACKUPS,
             encoding="utf-8",
         )
         fh.setLevel(logging.DEBUG)
@@ -84,8 +90,8 @@ def _configure_base_logger() -> logging.Logger:
         try:
             fh = RotatingFileHandler(
                 fallback_path,
-                maxBytes=2 * 1024 * 1024,
-                backupCount=1,
+                maxBytes=_LOG_MAX_BYTES,
+                backupCount=_FALLBACK_LOG_BACKUPS,
                 encoding="utf-8",
             )
             fh.setLevel(logging.DEBUG)
