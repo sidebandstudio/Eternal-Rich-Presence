@@ -765,3 +765,13 @@ def test_headless_message_box_is_logged_not_shown(monkeypatch, log_text):
 
 def test_help_mentions_the_headless_switch():
     assert "ETERNALRP_HEADLESS=1" in main._USAGE
+
+
+def test_host_privacy_settings_are_off_unless_read_as_real_booleans(host, monkeypatch):
+    from test_shell_config_recovery import _non_boolean_snapshot
+
+    monkeypatch.setattr(utils, "read_config_values", _non_boolean_snapshot)
+    _write_valid_config(host)
+    assert _run_main(monkeypatch) == 0
+    assert host.cover_upload is False and host.auto_accept is False
+    assert any("(SyntaxError)" in box and "ASSET_KEY" in box for box in host.boxes)

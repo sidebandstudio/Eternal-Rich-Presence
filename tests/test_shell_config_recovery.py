@@ -244,3 +244,26 @@ def test_shell_writes_no_config_backup_or_temp_file():
                     assert (name, scopes.get(id(node), "<module>")) in _ALLOWED_OPEN_FOR_WRITE, (
                         where
                     )
+
+
+def _non_boolean_snapshot(path=None):
+    """What a reader handing back raw values would return: privacy settings
+    that are truthy but not booleans, from a damaged file."""
+    values = utils.ConfigValues(utils._CONFIG_DEFAULTS)
+    values.update(CLIENT_ID=EMBEDDED_CLIENT_ID, COVER_ART_UPLOAD="yes", AUTO_ACCEPT_JOIN_REQUESTS=1)
+    values.recovered, values.unreadable, values.error = True, ("ASSET_KEY",), "SyntaxError"
+    return values
+
+
+def test_privacy_settings_are_off_unless_read_as_real_booleans(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup_gui, "read_config_values", _non_boolean_snapshot)
+    _fields, auto_accept, cover_upload, notice, _identity = setup_gui._initial_state(
+        str(tmp_path / "config.py")
+    )
+    assert auto_accept is False and cover_upload is False
+    assert "(SyntaxError)" in notice and "ASSET_KEY" in notice
+
+
+def test_damaged_config_warning_names_the_reader_error():
+    text = main._damaged_config_message(_non_boolean_snapshot())
+    assert "(SyntaxError)" in text and "ASSET_KEY" in text

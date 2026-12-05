@@ -186,14 +186,15 @@ def _initial_state(cfg_path: str) -> tuple[dict, bool, bool, str | None, tuple |
             if names
             else "Some lines couldn't be read. "
         )
+        reason = getattr(values, "error", "") or "unknown error"
         notice = (
-            f"config.py didn't load cleanly. {unreadable}Check the form before "
+            f"config.py didn't load cleanly ({reason}). {unreadable}Check the form before "
             "saving; the old file is kept beside it as a .bak copy."
         )
     return (
         out,
-        bool(values["AUTO_ACCEPT_JOIN_REQUESTS"]),
-        bool(values["COVER_ART_UPLOAD"]),
+        values["AUTO_ACCEPT_JOIN_REQUESTS"] is True,  # on only if read as a real True
+        values["COVER_ART_UPLOAD"] is True,
         notice,
         identity,
     )

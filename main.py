@@ -181,8 +181,9 @@ def _damaged_config_message(values) -> str:
     """Warning for a config.py that didn't load cleanly: setting names only,
     never values (those can be secrets)."""
     names = ", ".join(getattr(values, "unreadable", ())) or "none (other lines were damaged)"
+    reason = getattr(values, "error", "") or "unknown error"
     return (
-        "config.py didn't load cleanly, so some settings couldn't be read: "
+        f"config.py didn't load cleanly ({reason}), so some settings couldn't be read: "
         f"{names}.\n\n"
         "EternalRichPresence is running with the settings it could read; privacy "
         "options it couldn't read are off. Open Dev > Open Setup to check them "
@@ -800,10 +801,11 @@ def run_host_mode() -> int:
     if getattr(cfg, "recovered", False):
         _msgbox(_damaged_config_message(cfg), "Settings Need Attention", info=True)
 
-    # Tray toggles flip these and write them through the core writer.
+    # Tray toggles flip these and write them through the core writer. A
+    # privacy setting is on only if it was read as a real True.
     settings = {
-        "COVER_ART_UPLOAD": bool(cfg["COVER_ART_UPLOAD"]),
-        "AUTO_ACCEPT_JOIN_REQUESTS": bool(cfg["AUTO_ACCEPT_JOIN_REQUESTS"]),
+        "COVER_ART_UPLOAD": cfg["COVER_ART_UPLOAD"] is True,
+        "AUTO_ACCEPT_JOIN_REQUESTS": cfg["AUTO_ACCEPT_JOIN_REQUESTS"] is True,
     }
 
     _register_link_handlers(CLIENT_ID)
