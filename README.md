@@ -16,15 +16,17 @@ Shows the song you're playing in Apple Music or Spotify on your Discord profile,
 
 ## What it does
 
-EternalRichPresence is a small Windows tray app. It reads what is playing in the Apple Music app, iTunes or Spotify and sends it to the Discord desktop app as a "Listening to" activity. Friends who also run it can click Join on your profile and the same song starts for them, at the same point, in Spotify or Apple Music.
+EternalRichPresence is a small Windows tray app. It reads what is playing in the Apple Music app, iTunes or Spotify and sends it to the Discord desktop app as a "Listening to" activity. Friends who also run it can click Join on your profile. Their app starts the same song in their Spotify, close to where you are in it, or opens a search for it on Apple Music.
 
 It is a single portable `.exe`. There is no installer, it needs no administrator rights, and Discord comes preconfigured.
 
 ## Download and first run
 
+These instructions are for EternalRichPresence 2.0 and later. Earlier builds, such as v1.0.0-beta, are set up differently (your own Discord application, an icon file beside the exe); their setup notes are on [their release page](https://github.com/sidebandstudio/Eternal-Rich-Presence/releases/tag/v1.0.0-beta).
+
 You need Windows 10 or 11 and the Discord desktop app. The browser version of Discord can't show Rich Presence.
 
-1. Download `EternalRichPresence.exe` from the [latest release](https://github.com/sidebandstudio/Eternal-Rich-Presence/releases).
+1. On the [Releases page](https://github.com/sidebandstudio/Eternal-Rich-Presence/releases), download `EternalRichPresence.exe` from the newest release numbered 2.0 or higher. If there isn't one yet, [build it from source](#running-from-source).
 2. Put it in a folder of its own. It writes its settings file, `config.py`, next to itself.
 3. Run it. Windows may show a SmartScreen warning the first time; see [Troubleshooting](#troubleshooting).
 4. Play something in Apple Music, iTunes or Spotify.
@@ -53,7 +55,7 @@ On launch the app registers two link handlers for your Windows account, `eternal
 Your member-list status reads "Listening to" and the song title. The activity card shows:
 
 - the song title, and "by" the artist on the line below
-- the album art, with the album name when you hover it
+- the album art, with the album name when you hover it. When it has to be looked up, it appears a moment after the song does.
 - a progress bar with elapsed and total time, when the player reports the song's length
 - a small badge next to the album art; hovering it names the source, Apple Music or Spotify
 - a Join button for [Listen Along](#listen-along)
@@ -62,25 +64,44 @@ When the song is found in Apple's or Spotify's public catalog, the title and art
 
 ## Privacy
 
-This is everything the app sends anywhere, and when.
+This is everything the app sends, to whom, when, and how to turn it off. There is no telemetry, analytics or update check.
 
-**To Discord.** The song title, artist, album, playback position and the album art address go to the Discord app on your PC, which shows them to anyone who can see your activity.
+**Your activity, to Discord.**
+- What: song title, artist, album, playback position, the album art address and catalog links, and a join secret. The join secret is an `eternalrp://` link holding the title, artist and your position in the song.
+- To whom: the Discord app on your PC, which passes it to Discord's servers. Discord shows the card to people who can see your activity, and keeps the join secret to hand to anyone whose join you accept.
+- When: whenever something is playing. The app sends an update when the song changes, when you skip within it, when its artwork arrives, and at least every 30 seconds.
+- Turn off: **Pause** in the tray menu, or **Exit**. Discord's **User Settings > Activity Privacy** hides the card from others.
 
-**Album art.** Discord can only show a picture it can download from a public address. With **Settings > Upload Album Art** on (the default):
+**Song title and artist, to Apple (artwork lookup).**
+- What: the title and artist, sent to Apple's public iTunes Search service (`itunes.apple.com`) to find the official artwork and the song's catalog page. No account or key is involved.
+- When: with **Settings > Upload Album Art** on (the default), for songs whose player gave no usable artwork address. That is every Apple Music and iTunes song, and a Spotify song only when Spotify's own image address is missing or unusable. Each song is looked up once; the app asks again after an hour if Apple had no match, or after a minute if the lookup failed.
+- Turn off: **Settings > Upload Album Art**. With it off the app does no lookup and no upload, and Discord shows the app's own icon.
 
-- On Spotify, the app uses Spotify's own image address. Nothing extra is sent.
-- On Apple Music and iTunes, the app sends the title and artist to Apple's public iTunes Search service (`itunes.apple.com`) to find the official artwork and the song's page. No account or key is involved. The app remembers the answer, so each song is looked up about once per session.
-- Only if neither gives a picture, and the player supplied one, the app uploads the image to [Litterbox](https://litterbox.catbox.moe), a public file host. Anyone with the link can open it, and Litterbox deletes it after 24 hours. Litterbox, like any web host, sees your IP address.
+**Album art image, to Litterbox (upload).**
+- What: the artwork image, uploaded to [Litterbox](https://litterbox.catbox.moe), a public file host. Anyone with the link can open it, and Litterbox deletes it after 24 hours. Like any web host, Litterbox sees your IP address.
+- When: with Upload Album Art on, only if neither the player nor Apple's catalog gave an artwork address and the player supplied the image itself. Only the Apple Music app supplies images. Each image is uploaded once and reused; one still in use after about 23 hours is uploaded again before Litterbox deletes it.
+- Turn off: **Settings > Upload Album Art**.
 
-With Upload Album Art off, the app does no lookup and no upload, and Discord shows the app's own icon instead.
+**Your Spotify account, to Spotify.**
+- What: your Spotify app's Client ID and Client Secret and your sign-in token; requests for what is playing; and, when you join someone, a search for their song's title and artist and a request to play the match on your active Spotify device.
+- When: only if you have set up Spotify. What is playing is checked every few seconds while the app runs.
+- Where it's stored: the Client ID and Client Secret in plain text in `config.py` next to the exe, the token in `%LOCALAPPDATA%\EternalRichPresence\.spotify_token_cache`.
+- Turn off: clear both Spotify fields in **Dev > Open Setup**.
 
-**Join requests.** With **Settings > Auto-Accept Join Requests** on (the default), when someone clicks Ask to Join on your activity, the app accepts for you. Their app then receives the title, artist and playback position, which are already on your card. Turn it off and requests are ignored.
+**Join requests, through Discord.**
+- What: when someone clicks Ask to Join on your activity and **Settings > Auto-Accept Join Requests** is on (the default), the app tells Discord to accept. Discord then gives them your join secret: the title, artist and position already on your card.
+- Turn off: **Settings > Auto-Accept Join Requests**. Requests are then ignored.
 
-**Spotify.** If you set Spotify up, the app talks to the Spotify Web API with your own Spotify app's credentials. Your Client ID and Client Secret are stored in plain text in `config.py` next to the exe. The sign-in token is stored in `%LOCALAPPDATA%\EternalRichPresence\.spotify_token_cache`.
+**Songs you join, to Spotify or Apple.**
+- What: when you click Join on a friend's activity or open an `eternalrp://` link, the app searches for that song's title and artist on Spotify and plays it, if you have Spotify set up and signed in. Otherwise, or if that fails, it opens a search for the title and artist on `music.apple.com` in your browser.
+- When: only when you join or open a link. This happens whatever Upload Album Art is set to.
+- Turn off: don't click Join or open the link.
 
-**The log.** The app keeps a log at `%LOCALAPPDATA%\EternalRichPresence\eternalrp.log` (if that folder can't be written, next to the exe or in your temp folder instead). It rotates at 2 MB and keeps three old copies. It holds the songs you played, Listen Along links, the Discord usernames of people who asked to join you, and file paths that include your Windows user name. It never leaves your PC unless you send it to someone.
-
-There is no telemetry, analytics or update check.
+**The log, kept on your PC.**
+- Where: `%LOCALAPPDATA%\EternalRichPresence\eternalrp.log`. Only if that folder can't be used, the log goes next to the exe instead, and if that fails, to your temp folder. Next to the exe it is in whatever folder you keep the exe in, so if that folder syncs to OneDrive or another cloud service, the log syncs too.
+- What: the songs you played, the titles of songs you joined, the Discord usernames of people who asked to join you, and file paths that include your Windows user name. Join links and join secrets are deliberately left out.
+- Size: it rotates at 2 MB and keeps three old copies.
+- It never leaves your PC unless you send it to someone.
 
 <a id="quick-start-prebuilt"></a>
 
@@ -112,20 +133,20 @@ When both are configured, the app checks Spotify first and then Apple Music.
 
 ## Listen Along
 
-Your activity card has a Join button. When a friend who also runs EternalRichPresence clicks it, your app accepts the request (unless you turned that off, see [Privacy](#privacy)) and Discord hands their app a link with the song and your playback position. Their app then:
+Your activity card has a Join button. When a friend who also runs EternalRichPresence clicks it, your app accepts the request (unless you turned that off, see [Privacy](#privacy)) and Discord hands their app a link with the song's title and artist and your position in it. Their app then:
 
-1. starts the song in their Spotify at your position, if they have set up Spotify, have Premium, and have Spotify open on some device; or
-2. opens a search for the song on `music.apple.com` in their browser.
+1. searches Spotify for the song and starts it on their active Spotify device at about your position, if they have set up Spotify, have Premium, and have Spotify open on some device; or
+2. opens a search for the song on `music.apple.com` in their browser, where they pick it and press play themselves.
 
-If Spotify is open but idle, the app asks them to press play on any song first and try again.
+It is a one-time jump, not a shared session. The position is the one in your last activity update, which can be up to 30 seconds old, so the two of you start close together but not in lockstep, and nothing keeps you in sync afterwards. If Spotify is open but idle, the app asks them to press play on any song first and try again.
 
 You can also share a link by hand. **Copy Listen Along Link** puts an `eternalrp://sync?...` link on your clipboard. Anyone with the app can paste it into Win+R to open it. If links stop opening the app, use **Repair Listen Along**.
 
 ## Troubleshooting
 
-**Discord says "Playing EternalRichPresence" instead of "Listening to".** Fixed in 2.0. Older versions sent the activity in a form that current versions of the pypresence library reject, so Discord fell back to showing the app like a game. Update to the latest release. If you run from source, run `pip install -r requirements.txt` again.
+**Discord says "Playing EternalRichPresence" instead of "Listening to".** Fixed in 2.0. Older versions sent the activity in a form that current versions of the pypresence library reject, so Discord fell back to showing the app like a game. Use 2.0 or later. If you run from source, run `pip install -r requirements.txt` again.
 
-**"Windows protected your PC" (SmartScreen).** The exe isn't code-signed, so Windows warns about it until enough people have run it. Click **More info**, then **Run anyway**. To check your copy is the one GitHub built, compare its hash with `SHA256SUMS.txt` from the same release:
+**"Windows protected your PC" (SmartScreen).** The exe isn't code-signed, so Windows warns about it until enough people have run it. Click **More info**, then **Run anyway**. Releases from 2.0 on include a `SHA256SUMS.txt`; to check your copy is the one GitHub built, compare its hash with that file from the same release:
 
 ```powershell
 Get-FileHash .\EternalRichPresence.exe -Algorithm SHA256
