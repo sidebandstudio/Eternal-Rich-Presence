@@ -18,8 +18,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from providers.apple_music import (  # noqa: E402
     _WIN_EPOCH_OFFSET,
+    _buffer_bytes,
     _looks_like_apple_source,
     _smtc_elapsed_since_update,
+    _split_artist_album,
 )
 
 
@@ -65,3 +67,48 @@ def test_elapsed_degrades_to_zero():
         universal_time = 0
 
     assert _smtc_elapsed_since_update(Timeline(WeirdFileTime())) == 0.0
+
+
+def test_elapsed_ignores_default_or_ancient_timestamps():
+    # An app that never stamps the timeline reports 1601-01-01 (or similar);
+    # "elapsed since then" must not be added to the position.
+    tl = Timeline(datetime(1601, 1, 1, tzinfo=UTC))
+    assert _smtc_elapsed_since_update(tl) == 0.0
+    tl = Timeline(datetime.now(UTC) - timedelta(days=3))
+    assert _smtc_elapsed_since_update(tl) == 0.0
+
+
+def test_split_apple_music_packed_artist():
+    # Apple Music for Windows: album empty, "Artist — Album" in the artist.
+    assert _split_artist_album("Sik-K & Lil Moshpit \u2014 K-FLIP+", "") == (
+        "Sik-K & Lil Moshpit",
+        "K-FLIP+",
+    )
+    # Classical: composer and performer stay together as the artist.
+    assert _split_artist_album("Bach \u2014 Glenn Gould \u2014 Goldberg Variations", "") == (
+        "Bach \u2014 Glenn Gould",
+        "Goldberg Variations",
+    )
+
+
+def test_split_leaves_proper_metadata_alone():
+    assert _split_artist_album("Artist \u2014 Thing", "Real Album") == (
+        "Artist \u2014 Thing",
+        "Real Album",
+    )
+    assert _split_artist_album("Artist - Single", "") == ("Artist - Single", "")
+    assert _split_artist_album("AC\u2014DC", "") == ("AC\u2014DC", "")  # unspaced dash
+    assert _split_artist_album(" \u2014 Album", "") == (" \u2014 Album", "")
+    assert _split_artist_album("Artist \u2014 ", "") == ("Artist \u2014 ", "")
+
+
+class FakeBuffer(bytearray):
+    def __init__(self, data, length):
+        super().__init__(data)
+        self.length = length
+
+
+def test_buffer_bytes_uses_filled_length():
+    assert _buffer_bytes(FakeBuffer(b"abcdef", 3)) == b"abc"
+    assert _buffer_bytes(FakeBuffer(b"\0" * 8, 0)) is None  # nothing was read
+    assert _buffer_bytes(object()) is None

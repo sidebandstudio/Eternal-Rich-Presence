@@ -28,6 +28,32 @@ def _looks_like_apple_source(app_id: str) -> bool:
     return "itunes" in norm or "applemusic" in norm or "apple music" in norm
 
 
+# The Apple Music app for Windows leaves the SMTC album empty and publishes
+# "<artist> — <album>" (spaced em dash) as the artist. Catalog titles use a
+# hyphen for suffixes (" - Single"), so the em dash does not collide.
+_APPLE_ARTIST_ALBUM_SEP = " \u2014 "
+
+
+def _split_artist_album(artist: str, album: str) -> tuple[str, str]:
+    """Undo Apple Music's "Artist — Album" packing, only when album is empty.
+
+    Splits on the last separator: a classical "Composer — Performer — Album"
+    keeps "Composer — Performer" as the artist.
+    """
+    if album or _APPLE_ARTIST_ALBUM_SEP not in artist:
+        return artist, album
+    head, _, tail = artist.rpartition(_APPLE_ARTIST_ALBUM_SEP)
+    head, tail = head.strip(), tail.strip()
+    if not head or not tail:
+        return artist, album
+    return head, tail
+
+
+# A timeline stamped before this (or more than a day ago) is a default value,
+# not a real update; compensating from it would push the position past the end.
+_SMTC_MAX_COMPENSATION = 24 * 3600
+
+
 def _smtc_elapsed_since_update(timeline) -> float:
     """Return seconds elapsed since SMTC last updated the timeline snapshot.
 
@@ -50,10 +76,21 @@ def _smtc_elapsed_since_update(timeline) -> float:
             if filetime is None or filetime == 0:
                 return 0.0
             updated_unix = (filetime - _WIN_EPOCH_OFFSET) / 10_000_000
-        return max(0.0, time.time() - updated_unix)
+        elapsed = time.time() - updated_unix
+        if elapsed > _SMTC_MAX_COMPENSATION:
+            return 0.0
+        return max(0.0, elapsed)
     except Exception as e:
         log.debug("_smtc_elapsed_since_update: %s", e)
         return 0.0
+
+
+def _buffer_bytes(buf) -> bytes | None:
+    """Copy the filled part of a WinRT IBuffer; None when it is empty."""
+    n = int(getattr(buf, "length", 0) or 0)
+    if n <= 0:
+        return None
+    return bytes(bytearray(buf)[:n])
 
 
 class AppleMusicProvider(BaseProvider):
@@ -198,6 +235,7 @@ class AppleMusicProvider(BaseProvider):
                         title = (props.title or "Unknown").strip() or "Unknown"
                         artist = (props.artist or "Unknown Artist").strip() or "Unknown Artist"
                         album = (getattr(props, "album_title", "") or "").strip()
+                        artist, album = _split_artist_album(artist, album)
 
                         pos_sec = None
                         duration_sec = None
@@ -298,9 +336,12 @@ class AppleMusicProvider(BaseProvider):
                 stream = await thumb_ref.open_read_async()
                 try:
                     buf = Buffer(2 * 1024 * 1024)
-                    await stream.read_async(buf, buf.capacity, InputStreamOptions.READ_AHEAD)
-                    n = getattr(buf, "length", buf.capacity)
-                    return bytes(bytearray(buf)[:n])
+                    # ReadAsync may return the data in a different buffer than
+                    # the one passed in; only the returned one is reliable.
+                    result = await stream.read_async(
+                        buf, buf.capacity, InputStreamOptions.READ_AHEAD
+                    )
+                    return _buffer_bytes(result if result is not None else buf)
                 finally:
                     try:
                         stream.close()
