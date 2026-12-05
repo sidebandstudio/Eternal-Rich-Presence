@@ -198,12 +198,30 @@ def _enable_dpi_awareness() -> None:
             log.debug("DPI awareness unavailable: %s", e)
 
 
-def _msgbox(text: str, title: str = APP_NAME, info: bool = False) -> None:
-    """Show a native Windows message box (works even with --noconsole)."""
+def _log_safe(text: object) -> str:
+    """``text`` as a single log line. Control characters and Unicode line or
+    paragraph separators are escaped, so outside text (track metadata, link
+    contents, exception messages) can't forge extra log entries."""
+    return "".join(
+        c.encode("unicode_escape").decode("ascii")
+        if unicodedata.category(c) in ("Cc", "Zl", "Zp")
+        else c
+        for c in str(text)
+    )
+
+
+def _msgbox(
+    text: str, title: str = APP_NAME, info: bool = False, log_text: str | None = None
+) -> None:
+    """Show a native Windows message box (works even with --noconsole).
+
+    The text is logged too, escaped to one line; ``log_text`` replaces it in
+    the log when the dialog shows data that shouldn't be written to disk."""
+    logged = _log_safe(text if log_text is None else log_text)
     if info:
-        log.info("MSGBOX: %s", text)
+        log.info("MSGBOX: %s", logged)
     else:
-        log.error("MSGBOX: %s", text)
+        log.error("MSGBOX: %s", logged)
     try:
         MB_SETFOREGROUND = 0x00010000
         MB_TASKMODAL = 0x00002000
@@ -534,6 +552,7 @@ def run_listener_mode(uri: str, spotify_provider=None) -> int:
         f"We couldn't start playback automatically.\n\nSearch for this track manually:\n{display}",
         "Listen Along",
         info=True,
+        log_text="Listen Along: couldn't start playback automatically",
     )
     return 1
 
@@ -661,7 +680,7 @@ def run_host_mode() -> int:
         from discord_events import DiscordEventListener
 
         def _on_join_event(secret: str):
-            log.debug("Dispatching ACTIVITY_JOIN to listener mode: %s", secret)
+            log.debug("Dispatching ACTIVITY_JOIN to listener mode: %r", secret)
             threading.Thread(
                 target=run_listener_mode,
                 args=(secret,),
