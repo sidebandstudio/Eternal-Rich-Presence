@@ -144,6 +144,8 @@ You can also share a link by hand. The **Copy Listen Along Link** menu item puts
 
 ## Troubleshooting
 
+Still stuck? Ask on the [Sideband Discord](https://discord.gg/zq3qqSdwgG).
+
 **Discord says "Playing EternalRichPresence" instead of "Listening to".** Fixed in 2.0. Older versions sent the activity in a form that current versions of the pypresence library reject, so Discord fell back to showing the app like a game. Use 2.0 or later. If you run from source, run `pip install -r requirements.txt` again.
 
 **"Windows protected your PC" (SmartScreen).** The exe isn't code-signed, so Windows warns about it until enough people have run it. Click **More info**, then **Run anyway**. Releases from 2.0 on include a `SHA256SUMS.txt`; to check your copy is the one GitHub built, compare its hash with that file from the same release:
